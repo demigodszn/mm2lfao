@@ -1,0 +1,2905 @@
+--[[ MM2 Hub v2
+
+One script. Open the menu with the round "M" button (phones) or RightShift (keyboards, changeable in
+Settings). Tap a module's name to open its settings, tap its switch to turn it on.
+
+  PHONE    tap M            open / close the menu
+           double tap M     lock it where it is (double tap again to unlock)
+           hold a module    puts that module on the screen as its own button (hold it again to remove it)
+           drag M / title   move them
+  KEYBOARD RightShift       open / close the menu
+           every module has a Keybind row in its settings
+
+  Visuals  Player ESP
+  Combat   Gun Silent Aim, Knife Silent Aim, Shoot Murderer, Knife Kill Aura, Hitbox Expansion, Fling
+  Movement Fly, Speed, Noclip, Jump, Wallhop
+  Farm     Auto Farm, Gun Grabber, Auto Open Crates
+  Misc     Anti Fling
+  Settings theme, transparency, size, menu key, configs, unload
+
+ADDING YOUR OWN: the end of this file has a template. Hub:Tab('Name') makes a tab, tab:Module({...}) a
+module, and a module takes :Toggle :Slider :Dropdown :TextBox :Button :Label. Anything you connect inside
+a module's Function can be handed to module:Give(...) and is released when the module is switched off.
+
+EXECUTORS: nothing here is tied to one executor. Every extra function (hookmetamethod, firetouchinterest,
+writefile, setclipboard, gethui ...) is checked for before it is used, and a module that needs one your
+executor lacks says so instead of failing. Settings shows what yours has.
+
+HOW IT KNOWS THINGS (all of it from public MM2 scripts, none of it from the game's own source, so each
+is a guess that is checked at run time and can be changed in the CONSTANTS block below):
+  roles    ReplicatedStorage.Remotes.Extras.GetPlayerData returns every player's role. If it is missing,
+           a player holding a Knife is the murderer and one holding a Gun the sheriff.
+  coins    Remotes.Gameplay.CoinCollected (type, current, max) says when the bag is full; the coins sit in
+           the map's CoinContainer.
+  shots    the old gun route is Gun.KnifeLocal.CreateBeam.RemoteFunction:InvokeServer(1, position, token);
+           the knife is Knife.Events.KnifeThrown:FireServer(CFrame ...). Silent aim rewrites the position in
+           the game's own call. Shoot Murderer can also learn a shot you fire by hand and repeat it. ]]
+
+local env = (getgenv and getgenv()) or _G
+
+-- Running it again replaces the old copy.
+if env.MM2Hub then
+	pcall(function()
+		env.MM2Hub:Destroy()
+	end)
+	env.MM2Hub = nil
+end
+
+------------------------------------------------------------------------------------------ executor layer
+-- Everything optional an executor may or may not give us, read once. A missing one is nil, never an error.
+local X = {
+	gethui = gethui,
+	cloneref = cloneref,
+	hookmetamethod = hookmetamethod,
+	getnamecallmethod = getnamecallmethod,
+	newcclosure = newcclosure,
+	checkcaller = checkcaller,
+	firetouchinterest = firetouchinterest,
+	setclipboard = setclipboard or toclipboard,
+	writefile = writefile,
+	readfile = readfile,
+	isfile = isfile,
+	isfolder = isfolder,
+	makefolder = makefolder,
+	delfile = delfile,
+	listfiles = listfiles,
+	identify = identifyexecutor
+}
+
+local function has(name)
+	return type(X[name]) == 'function'
+end
+
+local CAN = {
+	hook = has('hookmetamethod') and has('getnamecallmethod'),
+	files = has('writefile') and has('readfile') and has('isfile'),
+	folders = has('makefolder') and has('isfolder'),
+	list = has('listfiles'),
+	touch = has('firetouchinterest'),
+	clipboard = has('setclipboard')
+}
+
+local function service(name)
+	local found = game:GetService(name)
+	if has('cloneref') then
+		local ok, clone = pcall(X.cloneref, found)
+		if ok and clone then
+			return clone
+		end
+	end
+	return found
+end
+
+local Players = service('Players')
+local RunService = service('RunService')
+local UserInputService = service('UserInputService')
+local TweenService = service('TweenService')
+local Workspace = service('Workspace')
+local ReplicatedStorage = service('ReplicatedStorage')
+local HttpService = service('HttpService')
+local Stats = service('Stats')
+
+local lplr = Players.LocalPlayer
+
+------------------------------------------------------------------------------------------ CONSTANTS
+local KNIFE_TOOLS = {'Knife'}
+local GUN_TOOLS = {'Gun', 'Revolver'}
+local COIN_NAMES = {Coin_Server = true, Coin = true}
+local GUN_DROP_NAMES = {GunDrop = true}
+local GUN_TOKEN = 'AH2'        -- the last argument of the old gun call; the game changes it now and then
+local KNIFE_SPEED = 120        -- studs per second the thrown knife is assumed to travel, for the lead
+local FOLDER = 'MM2Hub'        -- workspace folder for configs
+
+local ROLE_COLORS = {
+	Murderer = Color3.fromRGB(255, 70, 70),
+	Sheriff = Color3.fromRGB(70, 150, 255),
+	Hero = Color3.fromRGB(80, 235, 235),
+	Innocent = Color3.fromRGB(110, 255, 140)
+}
+
+------------------------------------------------------------------------------------------ helpers
+local connections = {}
+local cleanups = {}
+
+local function connect(signal, callback)
+	local connection = signal:Connect(callback)
+	connections[#connections + 1] = connection
+	return connection
+end
+
+local function onDestroy(callback)
+	cleanups[#cleanups + 1] = callback
+end
+
+local function clamp(value, low, high)
+	return math.max(low, math.min(high, value))
+end
+
+local function new(class, props, parent)
+	local instance = Instance.new(class)
+	for key, value in pairs(props or {}) do
+		instance[key] = value
+	end
+	if parent then
+		instance.Parent = parent
+	end
+	return instance
+end
+
+local function viewport()
+	local camera = Workspace.CurrentCamera
+	return camera and camera.ViewportSize or Vector2.new(800, 450)
+end
+
+local function myParts()
+	local character = lplr.Character
+	return character, character and character:FindFirstChildOfClass('Humanoid'), character and character:FindFirstChild('HumanoidRootPart')
+end
+
+local function holds(player, names)
+	local backpack = player:FindFirstChildOfClass('Backpack')
+	local character = player.Character
+	for _, name in ipairs(names) do
+		if (character and character:FindFirstChild(name)) or (backpack and backpack:FindFirstChild(name)) then
+			return true
+		end
+	end
+	return false
+end
+
+-- A part of the world, or a model's first part.
+local function partOf(instance)
+	if not instance or not instance.Parent then return nil end
+	if instance:IsA('BasePart') then return instance end
+	return instance:FindFirstChildWhichIsA('BasePart', true)
+end
+
+local function mount(gui)
+	local ok = pcall(function()
+		gui.Parent = (has('gethui') and X.gethui()) or game:GetService('CoreGui')
+	end)
+	if not ok or not gui.Parent then
+		gui.Parent = lplr:WaitForChild('PlayerGui')
+	end
+end
+
+local function release(item)
+	local kind = typeof(item)
+	if kind == 'RBXScriptConnection' then
+		item:Disconnect()
+	elseif kind == 'Instance' then
+		item:Destroy()
+	elseif type(item) == 'function' then
+		item()
+	end
+end
+
+local function tween(instance, seconds, goal)
+	local ok = pcall(function()
+		TweenService:Create(instance, TweenInfo.new(seconds, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), goal):Play()
+	end)
+	if not ok then
+		for key, value in pairs(goal) do
+			instance[key] = value
+		end
+	end
+end
+
+------------------------------------------------------------------------------------------ themes
+local THEMES = {
+	Dark = {Window = Color3.fromRGB(20, 20, 24), Title = Color3.fromRGB(27, 27, 33), Panel = Color3.fromRGB(24, 24, 29), Card = Color3.fromRGB(36, 36, 44), Accent = Color3.fromRGB(235, 90, 70), Text = Color3.fromRGB(238, 238, 244), Muted = Color3.fromRGB(150, 150, 164), Off = Color3.fromRGB(64, 64, 76)},
+	Midnight = {Window = Color3.fromRGB(12, 14, 26), Title = Color3.fromRGB(18, 21, 38), Panel = Color3.fromRGB(15, 18, 32), Card = Color3.fromRGB(26, 30, 52), Accent = Color3.fromRGB(110, 130, 255), Text = Color3.fromRGB(232, 235, 255), Muted = Color3.fromRGB(135, 142, 185), Off = Color3.fromRGB(50, 56, 90)},
+	Ocean = {Window = Color3.fromRGB(10, 22, 30), Title = Color3.fromRGB(14, 32, 44), Panel = Color3.fromRGB(12, 27, 37), Card = Color3.fromRGB(22, 46, 62), Accent = Color3.fromRGB(40, 200, 220), Text = Color3.fromRGB(230, 248, 252), Muted = Color3.fromRGB(130, 170, 182), Off = Color3.fromRGB(44, 74, 90)},
+	Crimson = {Window = Color3.fromRGB(24, 12, 14), Title = Color3.fromRGB(34, 16, 19), Panel = Color3.fromRGB(29, 14, 17), Card = Color3.fromRGB(48, 24, 28), Accent = Color3.fromRGB(235, 50, 70), Text = Color3.fromRGB(252, 232, 234), Muted = Color3.fromRGB(184, 140, 146), Off = Color3.fromRGB(88, 48, 54)},
+	Emerald = {Window = Color3.fromRGB(10, 24, 18), Title = Color3.fromRGB(14, 34, 25), Panel = Color3.fromRGB(12, 29, 21), Card = Color3.fromRGB(22, 48, 36), Accent = Color3.fromRGB(60, 220, 130), Text = Color3.fromRGB(230, 252, 240), Muted = Color3.fromRGB(130, 180, 150), Off = Color3.fromRGB(44, 82, 62)},
+	Amethyst = {Window = Color3.fromRGB(20, 12, 28), Title = Color3.fromRGB(28, 17, 40), Panel = Color3.fromRGB(24, 14, 34), Card = Color3.fromRGB(40, 26, 58), Accent = Color3.fromRGB(190, 100, 255), Text = Color3.fromRGB(244, 232, 255), Muted = Color3.fromRGB(165, 140, 190), Off = Color3.fromRGB(70, 50, 100)},
+	Light = {Window = Color3.fromRGB(240, 241, 245), Title = Color3.fromRGB(226, 228, 236), Panel = Color3.fromRGB(232, 234, 241), Card = Color3.fromRGB(252, 252, 255), Accent = Color3.fromRGB(235, 90, 70), Text = Color3.fromRGB(28, 28, 36), Muted = Color3.fromRGB(110, 112, 128), Off = Color3.fromRGB(196, 198, 210)}
+}
+local THEME_NAMES = {'Dark', 'Midnight', 'Ocean', 'Crimson', 'Emerald', 'Amethyst', 'Light'}
+local Theme = {Name = 'Dark', Colors = THEMES.Dark}
+local bound = {}
+local repaints = {}
+
+local function paint(instance, property, key)
+	instance[property] = Theme.Colors[key]
+	bound[#bound + 1] = {instance, property, key}
+end
+
+local function onTheme(callback)
+	repaints[#repaints + 1] = callback
+	callback()
+end
+
+local function styled(instance, bindings)
+	for property, key in pairs(bindings) do
+		paint(instance, property, key)
+	end
+	return instance
+end
+
+local function round(instance, radius)
+	return new('UICorner', {CornerRadius = UDim.new(0, radius)}, instance)
+end
+
+local function label(parent, props)
+	local tone = props.Tone or 'Text'
+	props.Tone = nil
+	local merged = {
+		BackgroundTransparency = 1,
+		Font = Enum.Font.GothamMedium,
+		TextSize = 13,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Text = ''
+	}
+	for key, value in pairs(props) do
+		merged[key] = value
+	end
+	local instance = new('TextLabel', merged, parent)
+	paint(instance, 'TextColor3', tone)
+	return instance
+end
+
+------------------------------------------------------------------------------------------ the hub object
+local Hub = {Tabs = {}, Modules = {}, Settings = {Notifications = true, MenuKey = 'RightShift', Transparency = 0, Scale = 100}}
+
+local screen = new('ScreenGui', {Name = 'MM2Hub', ResetOnSpawn = false, IgnoreGuiInset = true, DisplayOrder = 100, ZIndexBehavior = Enum.ZIndexBehavior.Sibling})
+mount(screen)
+
+local view = viewport()
+local WIDTH = math.min(540, view.X - 20)
+local HEIGHT = math.min(350, view.Y - 50)
+
+local window = styled(new('Frame', {
+	BorderSizePixel = 0,
+	Position = UDim2.fromOffset(math.floor((view.X - WIDTH) / 2), math.floor((view.Y - HEIGHT) / 2)),
+	Size = UDim2.fromOffset(WIDTH, HEIGHT),
+	ClipsDescendants = true
+}, screen), {BackgroundColor3 = 'Window'})
+round(window, 12)
+local windowStroke = new('UIStroke', {Thickness = 1, Transparency = 0.6}, window)
+paint(windowStroke, 'Color', 'Muted')
+local scaleObject = new('UIScale', {Scale = 1}, window)
+
+local alphaTargets = {}
+local function track(instance)
+	alphaTargets[#alphaTargets + 1] = instance
+	return instance
+end
+track(window)
+
+local titleBar = styled(new('Frame', {BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, 36)}, window), {BackgroundColor3 = 'Title'})
+track(titleBar)
+local accentLine = styled(new('Frame', {BorderSizePixel = 0, Position = UDim2.new(0, 0, 1, -2), Size = UDim2.new(1, 0, 0, 2)}, titleBar), {BackgroundColor3 = 'Accent'})
+label(titleBar, {Text = 'MM2 Hub', Font = Enum.Font.GothamBold, TextSize = 15, Position = UDim2.fromOffset(14, 0), Size = UDim2.new(0, 90, 1, -2)})
+label(titleBar, {Text = 'v2', Tone = 'Accent', Font = Enum.Font.GothamBold, TextSize = 12, Position = UDim2.fromOffset(86, 2), Size = UDim2.new(0, 30, 1, -2)})
+local subtitle = label(titleBar, {Text = '', Tone = 'Muted', TextSize = 11, TextXAlignment = Enum.TextXAlignment.Right, AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -86, 0, 0), Size = UDim2.new(0.5, 0, 1, -2)})
+
+local function titleButton(text, offset)
+	local button = new('TextButton', {BackgroundTransparency = 1, Font = Enum.Font.GothamBold, Text = text, TextSize = 18, AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, offset, 0, 0), Size = UDim2.fromOffset(38, 34)}, titleBar)
+	paint(button, 'TextColor3', 'Muted')
+	return button
+end
+local minimize = titleButton('-', -40)
+local closeButton = titleButton('x', -2)
+
+local body = new('Frame', {BackgroundTransparency = 1, Position = UDim2.fromOffset(0, 36), Size = UDim2.new(1, 0, 1, -36)}, window)
+local sidebar = styled(new('ScrollingFrame', {BorderSizePixel = 0, Size = UDim2.new(0, 112, 1, 0), CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollBarThickness = 0}, body), {BackgroundColor3 = 'Panel'})
+track(sidebar)
+new('UIListLayout', {Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder}, sidebar)
+new('UIPadding', {PaddingTop = UDim.new(0, 8), PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8)}, sidebar)
+
+local content = new('Frame', {BackgroundTransparency = 1, Position = UDim2.fromOffset(112, 0), Size = UDim2.new(1, -112, 1, 0)}, body)
+local searchBox = styled(new('TextBox', {
+	BorderSizePixel = 0,
+	ClearTextOnFocus = false,
+	Font = Enum.Font.GothamMedium,
+	PlaceholderText = 'Search modules...',
+	Position = UDim2.fromOffset(8, 8),
+	Size = UDim2.new(1, -16, 0, 28),
+	Text = '',
+	TextSize = 13,
+	TextXAlignment = Enum.TextXAlignment.Left
+}, content), {BackgroundColor3 = 'Card', TextColor3 = 'Text', PlaceholderColor3 = 'Muted'})
+round(searchBox, 7)
+new('UIPadding', {PaddingLeft = UDim.new(0, 10)}, searchBox)
+track(searchBox)
+local pageHolder = new('Frame', {BackgroundTransparency = 1, Position = UDim2.fromOffset(0, 42), Size = UDim2.new(1, 0, 1, -42)}, content)
+
+-- The toast stack in the top right corner.
+local toastHolder = new('Frame', {BackgroundTransparency = 1, AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -12, 0, 12), Size = UDim2.fromOffset(250, 300)}, screen)
+new('UIListLayout', {Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder, HorizontalAlignment = Enum.HorizontalAlignment.Right}, toastHolder)
+
+function Hub:Notify(text, seconds, tone)
+	if not Hub.Settings.Notifications then return end
+	local toast = styled(new('Frame', {BorderSizePixel = 0, Size = UDim2.fromOffset(250, 38), BackgroundTransparency = 0.05}, toastHolder), {BackgroundColor3 = 'Card'})
+	round(toast, 8)
+	local bar = new('Frame', {BorderSizePixel = 0, Size = UDim2.new(0, 3, 1, 0)}, toast)
+	paint(bar, 'BackgroundColor3', tone or 'Accent')
+	label(toast, {Text = text, TextWrapped = true, TextSize = 12, Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -18, 1, 0)})
+	task.delay(seconds or 3, function()
+		tween(toast, 0.25, {BackgroundTransparency = 1})
+		task.wait(0.28)
+		toast:Destroy()
+	end)
+end
+
+-- Dragging: a press that moves past a few pixels drags the target, one that does not is a tap.
+local function draggable(handle, target, onTap, canDrag)
+	local dragging, origin, start, moved
+	connect(handle.InputBegan, function(input)
+		local kind = input.UserInputType
+		if dragging or (kind ~= Enum.UserInputType.Touch and kind ~= Enum.UserInputType.MouseButton1) then return end
+		dragging, origin, start, moved = input, input.Position, target.Position, false
+	end)
+	connect(UserInputService.InputChanged, function(input)
+		if not dragging or not (input == dragging or input.UserInputType == Enum.UserInputType.MouseMovement) then return end
+		local dx, dy = input.Position.X - origin.X, input.Position.Y - origin.Y
+		if dx * dx + dy * dy > 64 then
+			moved = true
+		end
+		if moved and not (canDrag and not canDrag()) then
+			target.Position = UDim2.new(start.X.Scale, start.X.Offset + dx, start.Y.Scale, start.Y.Offset + dy)
+		end
+	end)
+	connect(UserInputService.InputEnded, function(input)
+		if not dragging then return end
+		local kind = input.UserInputType
+		if input == dragging or (kind == Enum.UserInputType.MouseButton1 and dragging.UserInputType == kind) then
+			local wasMoved = moved
+			dragging = nil
+			if not wasMoved and onTap then
+				onTap()
+			end
+		end
+	end)
+end
+
+draggable(titleBar, window)
+
+local collapsed = false
+connect(minimize.MouseButton1Click, function()
+	collapsed = not collapsed
+	body.Visible = not collapsed
+	window.Size = collapsed and UDim2.fromOffset(WIDTH, 36) or UDim2.fromOffset(WIDTH, HEIGHT)
+	minimize.Text = collapsed and '+' or '-'
+end)
+connect(closeButton.MouseButton1Click, function()
+	window.Visible = false
+end)
+
+-- Transparency of the big surfaces (0 to 60 percent).
+function Hub:SetTransparency(percent)
+	Hub.Settings.Transparency = percent
+	for _, instance in ipairs(alphaTargets) do
+		instance.BackgroundTransparency = percent / 100
+	end
+end
+
+function Hub:SetScale(percent)
+	Hub.Settings.Scale = percent
+	scaleObject.Scale = percent / 100
+end
+
+function Hub:SetTheme(name)
+	if not THEMES[name] then return end
+	Theme.Name = name
+	Theme.Colors = THEMES[name]
+	for _, record in ipairs(bound) do
+		pcall(function()
+			record[1][record[2]] = Theme.Colors[record[3]]
+		end)
+	end
+	for _, callback in ipairs(repaints) do
+		pcall(callback)
+	end
+end
+
+------------------------------------------------------------------------------------------ the round menu button (phones)
+local bubble = styled(new('TextButton', {
+	AutoButtonColor = false,
+	BackgroundTransparency = 0.08,
+	Font = Enum.Font.GothamBold,
+	Text = 'M',
+	TextSize = 16,
+	Position = UDim2.fromOffset(12, math.floor(view.Y * 0.35)),
+	Size = UDim2.fromOffset(36, 36)
+}, screen), {BackgroundColor3 = 'Title', TextColor3 = 'Accent'})
+round(bubble, 18)
+local bubbleStroke = new('UIStroke', {Thickness = 2}, bubble)
+local bubbleLocked = false
+onTheme(function()
+	bubbleStroke.Color = bubbleLocked and Color3.fromRGB(80, 220, 130) or Theme.Colors.Accent
+end)
+
+local bubbleTaps, bubbleToken = 0, 0
+draggable(bubble, bubble, function()
+	-- a single tap waits a moment so a double tap can be told apart from it
+	bubbleTaps = bubbleTaps + 1
+	bubbleToken = bubbleToken + 1
+	local mine = bubbleToken
+	task.delay(0.28, function()
+		if mine ~= bubbleToken then return end
+		local count = bubbleTaps
+		bubbleTaps = 0
+		if count >= 2 then
+			bubbleLocked = not bubbleLocked
+			bubbleStroke.Color = bubbleLocked and Color3.fromRGB(80, 220, 130) or Theme.Colors.Accent
+			Hub:Notify(bubbleLocked and 'Menu button locked in place' or 'Menu button unlocked, drag it anywhere', 2)
+		else
+			window.Visible = not window.Visible
+		end
+	end)
+end, function()
+	return not bubbleLocked
+end)
+
+------------------------------------------------------------------------------------------ keys
+local listening
+local function keyName(input)
+	return input.KeyCode and input.KeyCode.Name or nil
+end
+
+connect(UserInputService.InputBegan, function(input, processed)
+	if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+	local name = keyName(input)
+	if listening then
+		local target = listening
+		listening = nil
+		target.Capture(name)
+		return
+	end
+	if processed or UserInputService:GetFocusedTextBox() then return end
+	if name == Hub.Settings.MenuKey then
+		window.Visible = not window.Visible
+		return
+	end
+	for _, module in ipairs(Hub.Modules) do
+		if module.Key and module.Key == name and not module.NoToggle then
+			module:SetEnabled(not module.Enabled)
+		end
+	end
+end)
+
+-- The next key pressed is handed to callback (used for the menu key).
+function Hub:Listen(callback)
+	listening = {Owner = nil, Capture = callback}
+end
+
+------------------------------------------------------------------------------------------ tabs and modules
+local pages = {}
+
+function Hub:Tab(name)
+	local tab = {Name = name, Modules = {}}
+
+	local button = new('TextButton', {
+		AutoButtonColor = false,
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		Font = Enum.Font.GothamMedium,
+		LayoutOrder = #Hub.Tabs + 1,
+		Size = UDim2.new(1, 0, 0, 32),
+		Text = name,
+		TextSize = 13
+	}, sidebar)
+	paint(button, 'BackgroundColor3', 'Card')
+	round(button, 7)
+	local marker = new('Frame', {BorderSizePixel = 0, AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 0, 0.5, 0), Size = UDim2.fromOffset(3, 16), Visible = false}, button)
+	paint(marker, 'BackgroundColor3', 'Accent')
+	round(marker, 2)
+
+	local page = new('ScrollingFrame', {
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		Size = UDim2.new(1, 0, 1, 0),
+		CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		ScrollBarThickness = 3,
+		Visible = false
+	}, pageHolder)
+	paint(page, 'ScrollBarImageColor3', 'Muted')
+	new('UIListLayout', {Padding = UDim.new(0, 7), SortOrder = Enum.SortOrder.LayoutOrder}, page)
+	new('UIPadding', {PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 10), PaddingBottom = UDim.new(0, 8)}, page)
+	pages[#pages + 1] = page
+
+	tab.Button, tab.Page, tab.Marker = button, page, marker
+	function tab:Select()
+		for _, other in ipairs(Hub.Tabs) do
+			local active = other == tab
+			other.Page.Visible = active
+			other.Marker.Visible = active
+			other.Button.BackgroundTransparency = active and 0.1 or 1
+			other.Button.TextColor3 = active and Theme.Colors.Text or Theme.Colors.Muted
+		end
+		Hub.CurrentTab = tab
+	end
+	onTheme(function()
+		local active = Hub.CurrentTab == tab
+		button.TextColor3 = active and Theme.Colors.Text or Theme.Colors.Muted
+	end)
+
+	connect(button.MouseButton1Click, function()
+		tab:Select()
+	end)
+	Hub.Tabs[#Hub.Tabs + 1] = tab
+	if #Hub.Tabs == 1 then
+		tab:Select()
+	end
+
+	function tab:Module(options)
+		local module = {Name = options.Name, Tab = tab, Enabled = false, Options = {}, NoToggle = options.NoToggle, Key = nil}
+		local owned = {}
+		local order = 0
+		local function nextOrder()
+			order = order + 1
+			return order
+		end
+
+		local card = styled(new('Frame', {
+			BackgroundTransparency = 0.05,
+			BorderSizePixel = 0,
+			LayoutOrder = #tab.Modules + 1,
+			Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y
+		}, page), {BackgroundColor3 = 'Card'})
+		round(card, 9)
+		new('UIListLayout', {SortOrder = Enum.SortOrder.LayoutOrder}, card)
+		module.Card = card
+
+		local headerHeight = options.Description and 44 or 38
+		local header = new('Frame', {BackgroundTransparency = 1, LayoutOrder = 1, Size = UDim2.new(1, 0, 0, headerHeight)}, card)
+		local nameButton = new('TextButton', {AutoButtonColor = false, BackgroundTransparency = 1, Size = UDim2.new(1, options.NoToggle and 0 or -64, 1, 0), Text = ''}, header)
+		label(nameButton, {Text = options.Name, Font = Enum.Font.GothamBold, TextSize = 13, Position = UDim2.fromOffset(12, options.Description and 5 or 0), Size = UDim2.new(1, -40, 0, options.Description and 20 or headerHeight)})
+		if options.Description then
+			label(nameButton, {Text = options.Description, Tone = 'Muted', TextSize = 11, Position = UDim2.fromOffset(12, 24), Size = UDim2.new(1, -40, 0, 16)})
+		end
+		local keyBadge = label(nameButton, {Text = '', Tone = 'Accent', Font = Enum.Font.GothamBold, TextSize = 11, TextXAlignment = Enum.TextXAlignment.Right, Position = UDim2.new(0, 0, 0, 0), Size = UDim2.new(1, -26, 1, 0)})
+		local arrow = label(nameButton, {Text = '+', Tone = 'Muted', TextXAlignment = Enum.TextXAlignment.Right, Size = UDim2.new(1, -8, 1, 0)})
+
+		local switch, knob
+		if not options.NoToggle then
+			switch = new('TextButton', {AutoButtonColor = false, AnchorPoint = Vector2.new(1, 0.5), BorderSizePixel = 0, Position = UDim2.new(1, -10, 0.5, 0), Size = UDim2.fromOffset(42, 22), Text = ''}, header)
+			round(switch, 11)
+			knob = new('Frame', {BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0, Position = UDim2.fromOffset(2, 2), Size = UDim2.fromOffset(18, 18)}, switch)
+			round(knob, 9)
+		end
+
+		local drawer = new('Frame', {BackgroundTransparency = 1, LayoutOrder = 2, Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, Visible = options.Expanded or false}, card)
+		new('UIListLayout', {Padding = UDim.new(0, 5), SortOrder = Enum.SortOrder.LayoutOrder}, drawer)
+		new('UIPadding', {PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12), PaddingBottom = UDim.new(0, 10), PaddingTop = UDim.new(0, 2)}, drawer)
+		arrow.Text = drawer.Visible and '-' or '+'
+
+		local function paintSwitch(animate)
+			if not switch then return end
+			local goal = module.Enabled and UDim2.fromOffset(22, 2) or UDim2.fromOffset(2, 2)
+			switch.BackgroundColor3 = module.Enabled and Theme.Colors.Accent or Theme.Colors.Off
+			if animate then
+				tween(knob, 0.12, {Position = goal})
+			else
+				knob.Position = goal
+			end
+		end
+		onTheme(function()
+			paintSwitch(false)
+		end)
+
+		-- the on-screen button of this module (phones: hold the card to add or remove it)
+		local function removeScreenButton()
+			if module.ScreenButton then
+				module.ScreenButton:Destroy()
+				module.ScreenButton = nil
+			end
+		end
+		local function addScreenButton(x, y)
+			if module.ScreenButton or module.NoToggle then return end
+			local short = ''
+			for word in string.gmatch(options.Name, '%S+') do
+				short = short .. string.sub(word, 1, 1)
+			end
+			if #short < 2 then short = string.sub(options.Name, 1, 3) end
+			local floating = new('TextButton', {
+				AutoButtonColor = false,
+				BackgroundTransparency = 0.08,
+				Font = Enum.Font.GothamBold,
+				Text = string.upper(string.sub(short, 1, 3)),
+				TextSize = 13,
+				Position = UDim2.fromOffset(x or math.floor(view.X * 0.8), y or math.floor(view.Y * 0.5)),
+				Size = UDim2.fromOffset(46, 46)
+			}, screen)
+			round(floating, 23)
+			local stroke = new('UIStroke', {Thickness = 2, Transparency = 0.2}, floating)
+			local function repaint()
+				floating.BackgroundColor3 = module.Enabled and Theme.Colors.Accent or Theme.Colors.Title
+				floating.TextColor3 = module.Enabled and Color3.new(1, 1, 1) or Theme.Colors.Text
+				stroke.Color = module.Enabled and Theme.Colors.Accent or Theme.Colors.Muted
+			end
+			module.RepaintScreen = repaint
+			onTheme(repaint)
+			draggable(floating, floating, function()
+				module:SetEnabled(not module.Enabled)
+			end)
+			module.ScreenButton = floating
+		end
+		module.AddScreenButton = addScreenButton
+		module.RemoveScreenButton = removeScreenButton
+
+		-- hold the header to add or remove the on-screen button
+		local pressed, holdToken, didHold = false, 0, false
+		connect(nameButton.InputBegan, function(input)
+			local kind = input.UserInputType
+			if kind ~= Enum.UserInputType.Touch and kind ~= Enum.UserInputType.MouseButton1 then return end
+			pressed, didHold = true, false
+			holdToken = holdToken + 1
+			local mine = holdToken
+			task.delay(0.6, function()
+				if mine == holdToken and pressed and not module.NoToggle then
+					didHold = true
+					if module.ScreenButton then
+						removeScreenButton()
+						Hub:Notify(options.Name .. ': on-screen button removed', 2)
+					else
+						addScreenButton()
+						Hub:Notify(options.Name .. ': on-screen button added, drag it where you like', 2.5)
+					end
+				end
+			end)
+		end)
+		connect(nameButton.InputEnded, function()
+			pressed = false
+		end)
+		connect(nameButton.MouseButton1Click, function()
+			if didHold then
+				didHold = false
+				return
+			end
+			drawer.Visible = not drawer.Visible
+			arrow.Text = drawer.Visible and '-' or '+'
+		end)
+
+		function module:Give(item)
+			owned[#owned + 1] = item
+			return item
+		end
+
+		function module:SetEnabled(state, silent)
+			if module.NoToggle then return end
+			state = state and true or false
+			if module.Enabled == state then return end
+			module.Enabled = state
+			paintSwitch(true)
+			if module.RepaintScreen then module.RepaintScreen() end
+			if options.Function then
+				local ok, problem = pcall(options.Function, state)
+				if not ok then
+					warn('[MM2 Hub] ' .. options.Name .. ': ' .. tostring(problem))
+					Hub:Notify(options.Name .. ' hit an error: ' .. tostring(problem), 4, 'Off')
+				end
+			end
+			if not state then
+				for _, item in ipairs(owned) do
+					pcall(release, item)
+				end
+				owned = {}
+			end
+		end
+
+		if switch then
+			connect(switch.MouseButton1Click, function()
+				module:SetEnabled(not module.Enabled)
+			end)
+		end
+
+		----------------------------------------------------- options
+		function module:Label(text)
+			local row = label(drawer, {Text = text, Tone = 'Muted', TextSize = 12, TextWrapped = true, LayoutOrder = nextOrder(), Size = UDim2.new(1, 0, 0, 18)})
+			local object = {Row = row}
+			function object:SetText(value)
+				row.Text = value
+			end
+			return object
+		end
+
+		function module:Toggle(spec)
+			local option = {Name = spec.Name, Value = spec.Default and true or false, Kind = 'toggle'}
+			local row = new('TextButton', {AutoButtonColor = false, BackgroundTransparency = 1, LayoutOrder = nextOrder(), Size = UDim2.new(1, 0, 0, 28), Text = ''}, drawer)
+			label(row, {Text = spec.Name, Size = UDim2.new(1, -40, 1, 0)})
+			local box = new('Frame', {AnchorPoint = Vector2.new(1, 0.5), BorderSizePixel = 0, Position = UDim2.new(1, 0, 0.5, 0), Size = UDim2.fromOffset(34, 18)}, row)
+			round(box, 9)
+			local dot = new('Frame', {BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0, Size = UDim2.fromOffset(14, 14)}, box)
+			round(dot, 7)
+			local function paintBox()
+				box.BackgroundColor3 = option.Value and Theme.Colors.Accent or Theme.Colors.Off
+				dot.Position = option.Value and UDim2.fromOffset(18, 2) or UDim2.fromOffset(2, 2)
+			end
+			function option:Set(value, silent)
+				option.Value = value and true or false
+				paintBox()
+				if spec.Function and not silent then
+					pcall(spec.Function, option.Value)
+				end
+			end
+			connect(row.MouseButton1Click, function()
+				option:Set(not option.Value)
+			end)
+			onTheme(paintBox)
+			module.Options[spec.Name] = option
+			return option
+		end
+
+		function module:Slider(spec)
+			local minimum, maximum, step = spec.Min, spec.Max, spec.Step or 1
+			local option = {Name = spec.Name, Value = spec.Default or minimum, Kind = 'slider'}
+			local row = new('TextButton', {AutoButtonColor = false, BackgroundTransparency = 1, LayoutOrder = nextOrder(), Size = UDim2.new(1, 0, 0, 42), Text = ''}, drawer)
+			local title = label(row, {Size = UDim2.new(1, 0, 0, 20)})
+			local bar = new('Frame', {BorderSizePixel = 0, Position = UDim2.fromOffset(0, 28), Size = UDim2.new(1, 0, 0, 8)}, row)
+			round(bar, 4)
+			local fill = new('Frame', {BorderSizePixel = 0, Size = UDim2.new(0, 0, 1, 0)}, bar)
+			round(fill, 4)
+			local function paintBar()
+				bar.BackgroundColor3 = Theme.Colors.Off
+				fill.BackgroundColor3 = Theme.Colors.Accent
+				title.Text = spec.Name .. ': ' .. tostring(option.Value) .. (spec.Suffix or '')
+				fill.Size = UDim2.new((option.Value - minimum) / (maximum - minimum), 0, 1, 0)
+			end
+			function option:Set(value, silent)
+				value = math.floor(value / step + 0.5) * step
+				option.Value = clamp(value, minimum, maximum)
+				paintBar()
+				if spec.Function and not silent then
+					pcall(spec.Function, option.Value)
+				end
+			end
+			local function fromInput(input)
+				local ratio = (input.Position.X - bar.AbsolutePosition.X) / math.max(bar.AbsoluteSize.X, 1)
+				option:Set(minimum + (maximum - minimum) * clamp(ratio, 0, 1))
+			end
+			local dragging
+			connect(row.InputBegan, function(input)
+				local kind = input.UserInputType
+				if dragging or (kind ~= Enum.UserInputType.Touch and kind ~= Enum.UserInputType.MouseButton1) then return end
+				dragging = input
+				fromInput(input)
+			end)
+			connect(UserInputService.InputChanged, function(input)
+				if dragging and (input == dragging or input.UserInputType == Enum.UserInputType.MouseMovement) then
+					fromInput(input)
+				end
+			end)
+			connect(UserInputService.InputEnded, function(input)
+				if dragging and (input == dragging or (input.UserInputType == Enum.UserInputType.MouseButton1 and dragging.UserInputType == input.UserInputType)) then
+					dragging = nil
+				end
+			end)
+			onTheme(paintBar)
+			module.Options[spec.Name] = option
+			return option
+		end
+
+		-- Each tap moves to the next entry of the list.
+		function module:Dropdown(spec)
+			local list = spec.List
+			local option = {Name = spec.Name, Value = list[1], Kind = 'dropdown'}
+			local index = 1
+			for i, entry in ipairs(list) do
+				if entry == spec.Default then index = i end
+			end
+			option.Value = list[index]
+			local row = new('TextButton', {AutoButtonColor = false, BorderSizePixel = 0, Font = Enum.Font.GothamMedium, LayoutOrder = nextOrder(), Size = UDim2.new(1, 0, 0, 30), TextSize = 13, Text = ''}, drawer)
+			round(row, 6)
+			local function paintRow()
+				row.BackgroundColor3 = Theme.Colors.Off
+				row.TextColor3 = Theme.Colors.Text
+				row.Text = spec.Name .. ':  ' .. tostring(option.Value)
+			end
+			function option:Set(value, silent)
+				for i, entry in ipairs(list) do
+					if entry == value then index = i end
+				end
+				option.Value = list[index]
+				paintRow()
+				if spec.Function and not silent then
+					pcall(spec.Function, option.Value)
+				end
+			end
+			function option:SetList(newList)
+				list = newList
+				index = 1
+				option.Value = list[1]
+				paintRow()
+			end
+			connect(row.MouseButton1Click, function()
+				if #list > 0 then
+					option:Set(list[index % #list + 1])
+				end
+			end)
+			onTheme(paintRow)
+			module.Options[spec.Name] = option
+			return option
+		end
+
+		function module:TextBox(spec)
+			local option = {Name = spec.Name, Value = spec.Default or '', Kind = 'text'}
+			local row = new('Frame', {BackgroundTransparency = 1, LayoutOrder = nextOrder(), Size = UDim2.new(1, 0, 0, 30)}, drawer)
+			label(row, {Text = spec.Name, Size = UDim2.new(0.38, 0, 1, 0)})
+			local box = new('TextBox', {BorderSizePixel = 0, ClearTextOnFocus = false, Font = Enum.Font.GothamMedium, AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 0, 0, 0), Size = UDim2.new(0.6, 0, 1, 0), Text = option.Value, PlaceholderText = spec.Placeholder or '', TextSize = 13}, row)
+			round(box, 6)
+			local function paintBox()
+				box.BackgroundColor3 = Theme.Colors.Off
+				box.TextColor3 = Theme.Colors.Text
+				box.PlaceholderColor3 = Theme.Colors.Muted
+			end
+			function option:Set(value, silent)
+				option.Value = tostring(value)
+				box.Text = option.Value
+				if spec.Function and not silent then
+					pcall(spec.Function, option.Value)
+				end
+			end
+			connect(box.FocusLost, function()
+				option.Value = box.Text
+				if spec.Function then
+					pcall(spec.Function, option.Value)
+				end
+			end)
+			onTheme(paintBox)
+			module.Options[spec.Name] = option
+			return option
+		end
+
+		function module:Button(spec)
+			local row = new('TextButton', {AutoButtonColor = true, BorderSizePixel = 0, Font = Enum.Font.GothamMedium, LayoutOrder = nextOrder(), Size = UDim2.new(1, 0, 0, 30), Text = spec.Name, TextSize = 13}, drawer)
+			round(row, 6)
+			onTheme(function()
+				row.BackgroundColor3 = Theme.Colors.Off
+				row.TextColor3 = Theme.Colors.Text
+			end)
+			connect(row.MouseButton1Click, function()
+				local ok, problem = pcall(spec.Function)
+				if not ok then
+					warn('[MM2 Hub] ' .. spec.Name .. ': ' .. tostring(problem))
+				end
+			end)
+			return row
+		end
+
+		-- Every module with a switch gets a keybind and an on-screen button row, first in its settings.
+		if not options.NoToggle then
+			local bindRow = new('TextButton', {AutoButtonColor = false, BorderSizePixel = 0, Font = Enum.Font.GothamMedium, LayoutOrder = nextOrder(), Size = UDim2.new(1, 0, 0, 30), TextSize = 13, Text = ''}, drawer)
+			round(bindRow, 6)
+			local function paintBind()
+				bindRow.BackgroundColor3 = Theme.Colors.Off
+				bindRow.TextColor3 = Theme.Colors.Text
+				bindRow.Text = 'Keybind:  ' .. (listening and listening.Owner == module and 'press a key...' or (module.Key or 'None'))
+				keyBadge.Text = module.Key and ('[' .. module.Key .. ']') or ''
+			end
+			function module:SetKey(name)
+				module.Key = name
+				paintBind()
+			end
+			connect(bindRow.MouseButton1Click, function()
+				listening = {Owner = module, Capture = function(name)
+					if name == 'Escape' or name == 'Backspace' or name == 'Delete' then
+						module.Key = nil
+					elseif name and name ~= 'Unknown' then
+						module.Key = name
+					end
+					paintBind()
+				end}
+				paintBind()
+			end)
+			onTheme(paintBind)
+
+			local screenToggle = module:Toggle({Name = 'On-screen button', Function = function(state)
+				if state then addScreenButton() else removeScreenButton() end
+			end})
+			module.ScreenToggle = screenToggle
+		end
+
+		tab.Modules[#tab.Modules + 1] = module
+		Hub.Modules[#Hub.Modules + 1] = module
+		return module
+	end
+
+	return tab
+end
+
+-- The search box hides the cards that do not match.
+local function applySearch()
+	local query = string.lower(searchBox.Text or '')
+	for _, module in ipairs(Hub.Modules) do
+		module.Card.Visible = query == '' or string.find(string.lower(module.Name), query, 1, true) ~= nil
+	end
+end
+connect(searchBox:GetPropertyChangedSignal('Text'), applySearch)
+
+------------------------------------------------------------------------------------------ save and load
+-- Everything a config holds: the look, and for every module its switch, key, button and settings.
+function Hub:Export()
+	local data = {Settings = {Theme = Theme.Name, Transparency = Hub.Settings.Transparency, Scale = Hub.Settings.Scale, MenuKey = Hub.Settings.MenuKey, Notifications = Hub.Settings.Notifications}, Modules = {}}
+	local position = window.Position
+	data.Window = {X = position.X.Offset, Y = position.Y.Offset}
+	for _, module in ipairs(Hub.Modules) do
+		if not module.NoExport then
+		local entry = {Enabled = module.Enabled, Key = module.Key, Options = {}}
+		if module.ScreenButton then
+			entry.Screen = {X = module.ScreenButton.Position.X.Offset, Y = module.ScreenButton.Position.Y.Offset}
+		end
+		for name, option in pairs(module.Options) do
+			if name ~= 'On-screen button' then
+				entry.Options[name] = option.Value
+			end
+		end
+		data.Modules[module.Tab.Name .. '/' .. module.Name] = entry
+		end
+	end
+	return data
+end
+
+function Hub:Import(data)
+	local settings = data.Settings or {}
+	if settings.Theme then Hub:SetTheme(settings.Theme) end
+	if settings.Transparency then Hub:SetTransparency(settings.Transparency) end
+	if settings.Scale then Hub:SetScale(settings.Scale) end
+	if settings.MenuKey then Hub.Settings.MenuKey = settings.MenuKey end
+	if settings.Notifications ~= nil then Hub.Settings.Notifications = settings.Notifications end
+	if data.Window then
+		window.Position = UDim2.fromOffset(data.Window.X, data.Window.Y)
+	end
+	for _, module in ipairs(Hub.Modules) do
+		local entry = not module.NoExport and data.Modules and data.Modules[module.Tab.Name .. '/' .. module.Name]
+		if entry then
+			for name, value in pairs(entry.Options or {}) do
+				local option = module.Options[name]
+				if option then
+					option:Set(value)
+				end
+			end
+			if module.SetKey then module:SetKey(entry.Key) end
+			if entry.Screen then
+				module.AddScreenButton(entry.Screen.X, entry.Screen.Y)
+				if module.ScreenToggle then module.ScreenToggle:Set(true, true) end
+			end
+			module:SetEnabled(entry.Enabled)
+		end
+	end
+	if Hub.AfterImport then Hub.AfterImport() end
+end
+
+function Hub:Destroy()
+	for _, tab in ipairs(Hub.Tabs) do
+		for _, module in ipairs(tab.Modules) do
+			pcall(function()
+				module:SetEnabled(false)
+				module.RemoveScreenButton()
+			end)
+		end
+	end
+	for _, callback in ipairs(cleanups) do
+		pcall(callback)
+	end
+	for _, connection in ipairs(connections) do
+		pcall(function()
+			connection:Disconnect()
+		end)
+	end
+	screen:Destroy()
+end
+
+local function setSubtitle(text)
+	subtitle.Text = text
+end
+
+------------------------------------------------------------------------------------------ roles
+-- Who is who. The game hands every player's role to a RemoteFunction (GetPlayerData); the server only
+-- fills it in once the round assigns roles, so it is asked often while a module needs it, and asked again
+-- the moment the round's own events fire (round start, map loading) so the roles show up as soon as the
+-- server has them, even while the screen is still black.
+local Roles = {Data = {}, Updated = 0, Users = 0, Burst = 0, Source = 'tools', Running = false}
+
+local function findPlayerData()
+	local remotes = ReplicatedStorage:FindFirstChild('Remotes')
+	local extras = remotes and remotes:FindFirstChild('Extras')
+	local direct = extras and extras:FindFirstChild('GetPlayerData')
+	if direct and direct:IsA('RemoteFunction') then
+		return direct
+	end
+	local found = ReplicatedStorage:FindFirstChild('GetPlayerData', true)
+	if found and found:IsA('RemoteFunction') then
+		return found
+	end
+	return nil
+end
+
+function Roles:Refresh()
+	local remote = findPlayerData()
+	if not remote then
+		Roles.Source = 'tools'
+		return false
+	end
+	local ok, data = pcall(function()
+		return remote:InvokeServer()
+	end)
+	if ok and type(data) == 'table' then
+		Roles.Data = data
+		Roles.Updated = os.clock()
+		Roles.Source = 'server'
+		return true
+	end
+	return false
+end
+
+-- role, dead
+function Roles:Get(player)
+	local info = Roles.Data[player.Name]
+	if type(info) == 'table' and type(info.Role) == 'string' and os.clock() - Roles.Updated < 8 then
+		local dead = info.Dead == true or info.Killed == true
+		if info.Role == 'Murderer' then return 'Murderer', dead end
+		if info.Role == 'Sheriff' then return 'Sheriff', dead end
+		if info.Role == 'Hero' then return 'Hero', dead end
+		return 'Innocent', dead
+	end
+	if holds(player, KNIFE_TOOLS) then return 'Murderer', false end
+	if holds(player, GUN_TOOLS) then return 'Sheriff', false end
+	return 'Innocent', false
+end
+
+local function aliveParts(player)
+	local character = player.Character
+	local humanoid = character and character:FindFirstChildOfClass('Humanoid')
+	local root = character and character:FindFirstChild('HumanoidRootPart')
+	if humanoid and root and humanoid.Health > 0 then
+		return character, humanoid, root
+	end
+	return nil
+end
+
+-- The first living player (not you) with this role.
+function Roles:Find(role)
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player ~= lplr then
+			local found, dead = Roles:Get(player)
+			if found == role and not dead then
+				local character, humanoid, root = aliveParts(player)
+				if character then
+					return player, character, root
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function hookRoundEvents()
+	if Roles.Hooked then return end
+	Roles.Hooked = true
+	local remotes = ReplicatedStorage:FindFirstChild('Remotes')
+	local gameplay = remotes and remotes:FindFirstChild('Gameplay')
+	if not gameplay then return end
+	for _, name in ipairs({'RoundStart', 'LoadingMap', 'PlayerDataChanged', 'RoundEndFade'}) do
+		local remote = gameplay:FindFirstChild(name)
+		if remote and remote:IsA('RemoteEvent') then
+			connect(remote.OnClientEvent, function()
+				Roles.Burst = os.clock() + 25
+				task.spawn(function()
+					Roles:Refresh()
+					task.wait(0.8)
+					Roles:Refresh()
+				end)
+			end)
+		end
+	end
+end
+
+-- Modules that need roles call Acquire when they switch on and Release when they switch off.
+function Roles:Acquire()
+	Roles.Users = Roles.Users + 1
+	hookRoundEvents()
+	if Roles.Running then return end
+	Roles.Running = true
+	task.spawn(function()
+		while Roles.Running and Roles.Users > 0 do
+			Roles:Refresh()
+			task.wait(os.clock() < Roles.Burst and 0.4 or 1.2)
+		end
+		Roles.Running = false
+	end)
+end
+
+function Roles:Release()
+	Roles.Users = math.max(Roles.Users - 1, 0)
+end
+onDestroy(function()
+	Roles.Users = 0
+	Roles.Running = false
+end)
+
+------------------------------------------------------------------------------------------ prediction
+-- Ping is read from the game's own network stats and kept between 1 and 500 ms, so the lead follows
+-- your connection with nothing to set.
+local function pingMs()
+	local ok, value = pcall(function()
+		return Stats.Network.ServerStatsItem['Data Ping']:GetValue()
+	end)
+	return clamp((ok and tonumber(value)) or 80, 1, 500)
+end
+
+-- Where a character will be when a shot sent now arrives: its position pushed along its velocity by the
+-- ping, plus (for something that travels, like a thrown knife) the travel time from origin at speed.
+local function predictPosition(character, origin, speed)
+	local root = character and character:FindFirstChild('HumanoidRootPart')
+	if not root then return nil end
+	local humanoid = character:FindFirstChildOfClass('Humanoid')
+	local velocity = root.AssemblyLinearVelocity
+	local state = humanoid and humanoid:GetState()
+	local airborne = state == Enum.HumanoidStateType.Freefall or state == Enum.HumanoidStateType.Jumping
+	local flat = Vector3.new(velocity.X, airborne and velocity.Y or 0, velocity.Z)
+	local ping = pingMs() / 1000
+	local position = root.Position + flat * ping
+	if speed and origin then
+		local travel = 0
+		for _ = 1, 3 do
+			position = root.Position + flat * (ping + travel)
+			travel = (position - origin).Magnitude / speed
+		end
+	end
+	return position
+end
+
+------------------------------------------------------------------------------------------ the shared hook
+-- One __namecall hook for the whole script, installed once per session. Modules register a handler (it may
+-- return replacement arguments) or an observer (it only watches). Nothing runs unless a module is on.
+local Hook = env.MM2HubHook
+if not Hook then
+	Hook = {Installed = false}
+	env.MM2HubHook = Hook
+end
+Hook.Handlers = {}
+Hook.Observers = {}
+Hook.Active = true
+onDestroy(function()
+	Hook.Active = false
+	Hook.Handlers = {}
+	Hook.Observers = {}
+end)
+
+local function installHook()
+	if not CAN.hook then return false end
+	if Hook.Installed then
+		Hook.Active = true
+		return true
+	end
+	local installed = pcall(function()
+		local old
+		local function replacement(self, ...)
+			local method = X.getnamecallmethod()
+			if Hook.Active and (method == 'FireServer' or method == 'InvokeServer') and typeof(self) == 'Instance' then
+				local ours = has('checkcaller') and X.checkcaller() or false
+				for _, observer in pairs(Hook.Observers) do
+					pcall(observer, self, method, ours, ...)
+				end
+				if not ours then
+					for _, handler in pairs(Hook.Handlers) do
+						local ok, packed = pcall(handler, self, method, ...)
+						if ok and packed then
+							return old(self, table.unpack(packed, 1, packed.n))
+						end
+					end
+				end
+			end
+			return old(self, ...)
+		end
+		if has('newcclosure') then
+			replacement = X.newcclosure(replacement)
+		end
+		old = X.hookmetamethod(game, '__namecall', replacement)
+	end)
+	Hook.Installed = installed
+	return installed
+end
+
+-- Swap every Vector3 argument for the aim point, and the last CFrame argument for one aimed there.
+local function retarget(position, keepOrigin, ...)
+	local packed = table.pack(...)
+	local changed = false
+	local lastCFrame
+	for index = 1, packed.n do
+		local kind = typeof(packed[index])
+		if kind == 'Vector3' then
+			packed[index] = position
+			changed = true
+		elseif kind == 'CFrame' then
+			lastCFrame = index
+		end
+	end
+	if lastCFrame then
+		local origin = packed[lastCFrame].Position
+		packed[lastCFrame] = keepOrigin and CFrame.lookAt(origin, position) or CFrame.new(position)
+		changed = true
+	end
+	return changed and packed or nil
+end
+
+-- the remote the gun shoots through, in either of the routes public scripts describe
+local function isGunRemote(remote)
+	local name = remote.Name
+	if name == 'ShootGun' or name == 'GunFired' then return true end
+	return name == 'RemoteFunction' and remote.Parent ~= nil and remote.Parent.Name == 'CreateBeam'
+end
+
+local function isKnifeRemote(remote)
+	return remote.Name == 'KnifeThrown'
+end
+
+------------------------------------------------------------------------------------------ tabs
+local TabVisuals = Hub:Tab('Visuals')
+local TabCombat = Hub:Tab('Combat')
+local TabMovement = Hub:Tab('Movement')
+local TabFarm = Hub:Tab('Farm')
+local TabMisc = Hub:Tab('Misc')
+local TabSettings = Hub:Tab('Settings')
+
+------------------------------------------------------------------------------------------ Player ESP
+do
+	local chams, boxes, tracers, tracerFrom, names, distance, fill, showMurderer, showSheriff, showInnocent, gunDrop
+	local ESP
+	ESP = TabVisuals:Module({
+		Name = 'Player ESP',
+		Description = 'Roles through walls',
+		Function = function(on)
+			if not on then return end
+			Roles:Acquire()
+			ESP:Give(function()
+				Roles:Release()
+			end)
+
+			local layer = new('ScreenGui', {Name = 'MM2HubESP', ResetOnSpawn = false, IgnoreGuiInset = true, DisplayOrder = 50, ZIndexBehavior = Enum.ZIndexBehavior.Sibling})
+			local chamFolder = new('Folder', {Name = 'Chams'}, layer)
+			mount(layer)
+			ESP:Give(layer)
+
+			local entries = {}
+			local function create()
+				local entry = {}
+				entry.Highlight = new('Highlight', {Enabled = false, DepthMode = Enum.HighlightDepthMode.AlwaysOnTop, OutlineTransparency = 0}, chamFolder)
+				entry.Box = new('Frame', {BackgroundTransparency = 1, BorderSizePixel = 0, Visible = false}, layer)
+				entry.Stroke = new('UIStroke', {Thickness = 1.5}, entry.Box)
+				entry.Line = new('Frame', {AnchorPoint = Vector2.new(0.5, 0.5), BorderSizePixel = 0, Visible = false}, layer)
+				entry.Label = new('TextLabel', {
+					AnchorPoint = Vector2.new(0.5, 1),
+					BackgroundTransparency = 1,
+					Font = Enum.Font.GothamBold,
+					Size = UDim2.fromOffset(240, 14),
+					Text = '',
+					TextSize = 12,
+					TextStrokeTransparency = 0.3,
+					Visible = false
+				}, layer)
+				return entry
+			end
+
+			local function hide(entry)
+				entry.Highlight.Enabled = false
+				entry.Box.Visible = false
+				entry.Line.Visible = false
+				entry.Label.Visible = false
+			end
+
+			local function forget(player)
+				local entry = entries[player]
+				if entry then
+					entry.Highlight:Destroy()
+					entry.Box:Destroy()
+					entry.Line:Destroy()
+					entry.Label:Destroy()
+					entries[player] = nil
+				end
+			end
+			ESP:Give(Players.PlayerRemoving:Connect(forget))
+
+			-- the gun the game drops when the sheriff dies, followed by events instead of searched for each frame
+			local drop
+			local dropHighlight = new('Highlight', {Enabled = false, DepthMode = Enum.HighlightDepthMode.AlwaysOnTop, FillColor = Color3.fromRGB(255, 220, 60), OutlineColor = Color3.fromRGB(255, 220, 60), FillTransparency = 0.4}, chamFolder)
+			local dropLabel = new('TextLabel', {AnchorPoint = Vector2.new(0.5, 1), BackgroundTransparency = 1, Font = Enum.Font.GothamBold, Size = UDim2.fromOffset(120, 14), Text = 'GUN', TextColor3 = Color3.fromRGB(255, 220, 60), TextSize = 12, TextStrokeTransparency = 0.3, Visible = false}, layer)
+			for _, instance in ipairs(Workspace:GetDescendants()) do
+				if GUN_DROP_NAMES[instance.Name] then
+					drop = instance
+				end
+			end
+			ESP:Give(Workspace.DescendantAdded:Connect(function(instance)
+				if GUN_DROP_NAMES[instance.Name] then
+					drop = instance
+				end
+			end))
+
+			local function step()
+				local camera = Workspace.CurrentCamera
+				if not camera then return end
+				local size = camera.ViewportSize
+				local _, _, myRoot = myParts()
+
+				for _, player in ipairs(Players:GetPlayers()) do
+					if player ~= lplr then
+						local entry = entries[player]
+						if not entry then
+							entry = create()
+							entries[player] = entry
+						end
+						local character, humanoid, root = aliveParts(player)
+						local role, dead = 'Innocent', false
+						if character then
+							role, dead = Roles:Get(player)
+						end
+						local wanted = character and not dead and (
+							(role == 'Murderer' and showMurderer.Value) or
+							((role == 'Sheriff' or role == 'Hero') and showSheriff.Value) or
+							(role == 'Innocent' and showInnocent.Value))
+						if not wanted then
+							hide(entry)
+						else
+							local color = ROLE_COLORS[role]
+
+							if chams.Value then
+								if entry.Highlight.Adornee ~= character then
+									entry.Highlight.Adornee = character
+								end
+								entry.Highlight.FillColor = color
+								entry.Highlight.OutlineColor = color
+								entry.Highlight.FillTransparency = 1 - fill.Value / 100
+								entry.Highlight.Enabled = true
+							else
+								entry.Highlight.Enabled = false
+							end
+
+							local top = camera:WorldToViewportPoint(root.Position + Vector3.new(0, 2.8, 0))
+							local bottom = camera:WorldToViewportPoint(root.Position - Vector3.new(0, 3.2, 0))
+							local inFront = top.Z > 0 and bottom.Z > 0
+							local centerX = (top.X + bottom.X) / 2
+							local topY = math.min(top.Y, bottom.Y)
+							local height = math.abs(bottom.Y - top.Y)
+
+							entry.Box.Visible = inFront and boxes.Value
+							if entry.Box.Visible then
+								local width = height * 0.55
+								entry.Box.Position = UDim2.fromOffset(centerX - width / 2, topY)
+								entry.Box.Size = UDim2.fromOffset(width, height)
+								entry.Stroke.Color = color
+							end
+
+							entry.Line.Visible = bottom.Z > 0 and tracers.Value
+							if entry.Line.Visible then
+								local from = tracerFrom.Value == 'Center' and Vector2.new(size.X / 2, size.Y / 2) or Vector2.new(size.X / 2, size.Y)
+								local to = Vector2.new(bottom.X, bottom.Y)
+								local delta = to - from
+								entry.Line.BackgroundColor3 = color
+								entry.Line.Size = UDim2.fromOffset(delta.Magnitude, 1.5)
+								entry.Line.Position = UDim2.fromOffset((from.X + to.X) / 2, (from.Y + to.Y) / 2)
+								entry.Line.Rotation = math.deg(math.atan2(delta.Y, delta.X))
+							end
+
+							entry.Label.Visible = inFront and (names.Value or distance.Value)
+							if entry.Label.Visible then
+								local text = names.Value and (player.DisplayName .. ' [' .. role .. ']') or ''
+								if distance.Value and myRoot then
+									text = text .. (text == '' and '' or '  ') .. math.floor((root.Position - myRoot.Position).Magnitude) .. 'm'
+								end
+								entry.Label.Text = text
+								entry.Label.TextColor3 = color
+								entry.Label.Position = UDim2.fromOffset(centerX, topY - 2)
+							end
+						end
+					end
+				end
+
+				local part = partOf(drop)
+				if gunDrop.Value and part then
+					dropHighlight.Adornee = drop
+					dropHighlight.Enabled = true
+					local point = camera:WorldToViewportPoint(part.Position + Vector3.new(0, 1.5, 0))
+					dropLabel.Visible = point.Z > 0
+					dropLabel.Position = UDim2.fromOffset(point.X, point.Y)
+				else
+					dropHighlight.Enabled = false
+					dropLabel.Visible = false
+				end
+			end
+
+			ESP:Give(RunService.RenderStepped:Connect(step))
+		end
+	})
+
+	chams = ESP:Toggle({Name = 'Chams', Default = true})
+	fill = ESP:Slider({Name = 'Cham fill', Min = 30, Max = 100, Default = 55, Step = 5, Suffix = '%'})
+	boxes = ESP:Toggle({Name = 'Boxes', Default = false})
+	tracers = ESP:Toggle({Name = 'Tracers', Default = false})
+	tracerFrom = ESP:Dropdown({Name = 'Tracer from', List = {'Bottom', 'Center'}})
+	names = ESP:Toggle({Name = 'Names and roles', Default = true})
+	distance = ESP:Toggle({Name = 'Distance', Default = true})
+	showMurderer = ESP:Toggle({Name = 'Show murderer', Default = true})
+	showSheriff = ESP:Toggle({Name = 'Show sheriff and hero', Default = true})
+	showInnocent = ESP:Toggle({Name = 'Show innocents', Default = true})
+	gunDrop = ESP:Toggle({Name = 'Dropped gun', Default = true})
+	ESP:Label('Roles come from the game as soon as the round hands them out, including while the screen is still black. Cham fill never goes below 30%.')
+	ESP:Button({
+		Name = 'Print role debug',
+		Function = function()
+			print('[MM2 Hub] roles, from ' .. Roles.Source .. ':')
+			for _, player in ipairs(Players:GetPlayers()) do
+				local role, dead = Roles:Get(player)
+				print('  ' .. player.Name .. ' -> ' .. role .. (dead and ' (dead)' or ''))
+			end
+			local remotes = ReplicatedStorage:FindFirstChild('Remotes')
+			if remotes then
+				for _, remote in ipairs(remotes:GetDescendants()) do
+					if remote:IsA('RemoteEvent') or remote:IsA('RemoteFunction') then
+						print('  ' .. remote.ClassName .. ' ' .. remote:GetFullName():gsub('^%b{}%.', ''))
+					end
+				end
+			else
+				print('  no ReplicatedStorage.Remotes')
+			end
+		end
+	})
+end
+
+------------------------------------------------------------------------------------------ Aim
+local function needHook(module)
+	if installHook() then
+		return true
+	end
+	Hub:Notify(module.Name .. ' needs hookmetamethod and this executor does not have it', 4, 'Off')
+	module:SetEnabled(false)
+	return false
+end
+
+-- who a knife or a shot is aimed at, by how close they are to the crosshair or to you
+local function pickVictim(mode)
+	local camera = Workspace.CurrentCamera
+	local _, _, myRoot = myParts()
+	local best, bestScore
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player ~= lplr then
+			local character, humanoid, root = aliveParts(player)
+			if character then
+				local score
+				if mode == 'Closest to crosshair' and camera then
+					local point = camera:WorldToViewportPoint(root.Position)
+					if point.Z > 0 then
+						score = (Vector2.new(point.X, point.Y) - camera.ViewportSize / 2).Magnitude
+					end
+				elseif myRoot then
+					score = (root.Position - myRoot.Position).Magnitude
+				end
+				if score and (not bestScore or score < bestScore) then
+					best, bestScore = character, score
+				end
+			end
+		end
+	end
+	return best
+end
+
+local function firstOrigin(...)
+	for index = 1, select('#', ...) do
+		local value = select(index, ...)
+		if typeof(value) == 'CFrame' then
+			return value.Position
+		end
+	end
+	return nil
+end
+
+do
+	local status
+	local GunSilent
+	GunSilent = TabCombat:Module({
+		Name = 'Gun Silent Aim',
+		Description = 'Your shots land on the murderer',
+		Function = function(on)
+			if not on then return end
+			if not needHook(GunSilent) then return end
+			Roles:Acquire()
+			GunSilent:Give(function()
+				Roles:Release()
+				Hook.Handlers.GunSilent = nil
+			end)
+			Hook.Handlers.GunSilent = function(remote, method, ...)
+				if not isGunRemote(remote) then return nil end
+				local _, character = Roles:Find('Murderer')
+				local position = character and predictPosition(character)
+				return position and retarget(position, false, ...) or nil
+			end
+			local running = true
+			GunSilent:Give(function()
+				running = false
+			end)
+			task.spawn(function()
+				while running do
+					status:SetText('Prediction: automatic, ping ' .. math.floor(pingMs()) .. ' ms')
+					task.wait(0.5)
+				end
+			end)
+		end
+	})
+	status = GunSilent:Label('Prediction: automatic, follows your ping from 1 to 500 ms')
+	GunSilent:Label('Rewrites the position in the shot the game sends, so fire as usual. Needs hookmetamethod.')
+end
+
+do
+	local status, target
+	local KnifeSilent
+	KnifeSilent = TabCombat:Module({
+		Name = 'Knife Silent Aim',
+		Description = 'Thrown knives lead their target',
+		Function = function(on)
+			if not on then return end
+			if not needHook(KnifeSilent) then return end
+			Hook.Handlers.KnifeSilent = function(remote, method, ...)
+				if not isKnifeRemote(remote) then return nil end
+				local character = pickVictim(target.Value)
+				if not character then return nil end
+				local _, _, myRoot = myParts()
+				local origin = firstOrigin(...) or (myRoot and myRoot.Position)
+				local position = predictPosition(character, origin, KNIFE_SPEED)
+				return position and retarget(position, true, ...) or nil
+			end
+			KnifeSilent:Give(function()
+				Hook.Handlers.KnifeSilent = nil
+			end)
+			local running = true
+			KnifeSilent:Give(function()
+				running = false
+			end)
+			task.spawn(function()
+				while running do
+					status:SetText('Prediction: automatic, ping ' .. math.floor(pingMs()) .. ' ms')
+					task.wait(0.5)
+				end
+			end)
+		end
+	})
+	target = KnifeSilent:Dropdown({Name = 'Aim at', List = {'Closest to crosshair', 'Closest to me'}})
+	status = KnifeSilent:Label('Prediction: automatic, follows your ping from 1 to 500 ms')
+	KnifeSilent:Label('Throw as usual: the knife is aimed where the target will be when it arrives. A target that changes direction can still dodge it.')
+end
+
+do
+	local mode, cooldown, range, wallCheck, height
+	local ShootMurderer
+	local template
+	local warned = false
+
+	local function equipGun()
+		local character, humanoid = myParts()
+		if not character then return nil end
+		for _, name in ipairs(GUN_TOOLS) do
+			local held = character:FindFirstChild(name)
+			if held then return held end
+		end
+		local backpack = lplr:FindFirstChildOfClass('Backpack')
+		if backpack then
+			for _, name in ipairs(GUN_TOOLS) do
+				local tool = backpack:FindFirstChild(name)
+				if tool then
+					pcall(function()
+						humanoid:EquipTool(tool)
+					end)
+					task.wait(0.15)
+					return character:FindFirstChild(tool.Name) or tool
+				end
+			end
+		end
+		return nil
+	end
+
+	-- the shot you fired by hand, repeated with the murderer's position put in; failing that, the old route
+	local function fireAt(gun, position)
+		if template and template.Remote and template.Remote.Parent then
+			local packed = retarget(position, false, table.unpack(template.Args, 1, template.Args.n)) or template.Args
+			if template.Method == 'InvokeServer' then
+				template.Remote:InvokeServer(table.unpack(packed, 1, packed.n))
+			else
+				template.Remote:FireServer(table.unpack(packed, 1, packed.n))
+			end
+			return true
+		end
+		local knifeLocal = gun:FindFirstChild('KnifeLocal')
+		local beam = knifeLocal and knifeLocal:FindFirstChild('CreateBeam')
+		local remote = beam and beam:FindFirstChild('RemoteFunction')
+		if remote then
+			remote:InvokeServer(1, position, GUN_TOKEN)
+			return true
+		end
+		if not warned then
+			warned = true
+			Hub:Notify('Shoot once by hand so Shoot Murderer can learn how this version of the gun shoots', 5)
+		end
+		return false
+	end
+
+	local function lineClear(fromRoot, targetCharacter)
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		params.FilterDescendantsInstances = {lplr.Character, targetCharacter}
+		local goal = targetCharacter:FindFirstChild('HumanoidRootPart')
+		if not goal then return false end
+		local hit = Workspace:Raycast(fromRoot.Position, goal.Position - fromRoot.Position, params)
+		return hit == nil
+	end
+
+	local function shoot(blatant, targetCharacter, targetRoot)
+		local character, humanoid, root = myParts()
+		local gun = equipGun()
+		if not (gun and root) then return false end
+		if blatant then
+			local home = root.CFrame
+			root.CFrame = CFrame.new(targetRoot.Position + Vector3.new(0, height.Value, 0))
+			task.wait(0.15)
+			local position = predictPosition(targetCharacter) or targetRoot.Position
+			local fired = fireAt(gun, position)
+			task.wait(0.2)
+			if root.Parent then
+				root.CFrame = home
+			end
+			return fired
+		end
+		local position = predictPosition(targetCharacter)
+		return position ~= nil and fireAt(gun, position)
+	end
+
+	ShootMurderer = TabCombat:Module({
+		Name = 'Shoot Murderer',
+		Description = 'Sheriff: shoots the murderer for you',
+		Function = function(on)
+			if not on then return end
+			Roles:Acquire()
+			ShootMurderer:Give(function()
+				Roles:Release()
+				Hook.Observers.ShootLearn = nil
+			end)
+			-- learn the shot you fire by hand (needs the hook): it is repeated, with the murderer's position in it
+			if installHook() then
+				Hook.Observers.ShootLearn = function(remote, method, ours, ...)
+					if ours or not isGunRemote(remote) then return end
+					template = {Remote = remote, Method = method, Args = table.pack(...)}
+				end
+			end
+
+			local running = true
+			ShootMurderer:Give(function()
+				running = false
+			end)
+			task.spawn(function()
+				local last = 0
+				while running do
+					task.wait(0.1)
+					if not running then break end
+					if os.clock() - last >= cooldown.Value then
+						local character, humanoid, root = myParts()
+						if root and humanoid and humanoid.Health > 0 and holds(lplr, GUN_TOOLS) and Roles:Get(lplr) ~= 'Murderer' then
+							local _, targetCharacter, targetRoot = Roles:Find('Murderer')
+							if targetCharacter then
+								local blatant = mode.Value == 'Blatant'
+								local near = (targetRoot.Position - root.Position).Magnitude <= range.Value
+								local clear = blatant or not wallCheck.Value or lineClear(root, targetCharacter)
+								if (blatant or near) and clear then
+									local ok, fired = pcall(shoot, blatant, targetCharacter, targetRoot)
+									if ok and fired then
+										last = os.clock()
+									end
+								end
+							end
+						end
+					end
+				end
+			end)
+		end
+	})
+	mode = ShootMurderer:Dropdown({Name = 'Mode', List = {'Legit', 'Blatant'}})
+	cooldown = ShootMurderer:Slider({Name = 'Cooldown', Min = 1, Max = 8, Default = 3, Step = 0.5, Suffix = ' s'})
+	range = ShootMurderer:Slider({Name = 'Legit range', Min = 30, Max = 400, Default = 200, Step = 10, Suffix = ' studs'})
+	wallCheck = ShootMurderer:Toggle({Name = 'Legit: need a clear line', Default = true})
+	height = ShootMurderer:Slider({Name = 'Blatant height', Min = 4, Max = 25, Default = 8, Suffix = ' studs'})
+	ShootMurderer:Label('Legit shoots from where you stand, aimed with the same prediction as Gun Silent Aim. Blatant flies you above the murderer, shoots, and puts you back.')
+end
+
+------------------------------------------------------------------------------------------ Combat extras
+do
+	local size, transparency, who
+	local Hitbox
+	local originals = {}
+
+	local function restore(root)
+		local saved = originals[root]
+		if saved and root.Parent then
+			root.Size = saved.Size
+			root.Transparency = saved.Transparency
+			root.CanCollide = saved.CanCollide
+		end
+		originals[root] = nil
+	end
+
+	Hitbox = TabCombat:Module({
+		Name = 'Hitbox Expansion',
+		Description = 'Bigger bodies to hit',
+		Function = function(on)
+			if not on then
+				for root in pairs(originals) do
+					restore(root)
+				end
+				originals = {}
+				return
+			end
+			Roles:Acquire()
+			Hitbox:Give(function()
+				Roles:Release()
+			end)
+			Hitbox:Give(RunService.Heartbeat:Connect(function()
+				for _, player in ipairs(Players:GetPlayers()) do
+					if player ~= lplr then
+						local character, humanoid, root = aliveParts(player)
+						if root then
+							local role = Roles:Get(player)
+							local wanted = who.Value == 'Everyone'
+								or (who.Value == 'Murderer only' and role == 'Murderer')
+								or (who.Value == 'Everyone but the murderer' and role ~= 'Murderer')
+							if wanted then
+								if not originals[root] then
+									originals[root] = {Size = root.Size, Transparency = root.Transparency, CanCollide = root.CanCollide}
+								end
+								root.Size = Vector3.new(size.Value, size.Value, size.Value)
+								root.Transparency = transparency.Value / 100
+								root.CanCollide = false
+							else
+								restore(root)
+							end
+						end
+					end
+				end
+			end))
+		end
+	})
+	size = Hitbox:Slider({Name = 'Size', Min = 3, Max = 40, Default = 12, Suffix = ' studs'})
+	transparency = Hitbox:Slider({Name = 'Transparency', Min = 0, Max = 100, Default = 70, Step = 5, Suffix = '%'})
+	who = Hitbox:Dropdown({Name = 'Who', List = {'Everyone', 'Murderer only', 'Everyone but the murderer'}})
+	Hitbox:Label('Resizes everyone\'s body on your screen, which makes thrown knives and shots easier to land. The server still has its own idea of where they are.')
+end
+
+do
+	local range, pause, teleport
+	local Aura
+	local template
+
+	local function knifeTool()
+		local character, humanoid = myParts()
+		if not character then return nil end
+		for _, name in ipairs(KNIFE_TOOLS) do
+			local held = character:FindFirstChild(name)
+			if held then return held end
+		end
+		local backpack = lplr:FindFirstChildOfClass('Backpack')
+		if backpack and humanoid then
+			for _, name in ipairs(KNIFE_TOOLS) do
+				local tool = backpack:FindFirstChild(name)
+				if tool then
+					pcall(function()
+						humanoid:EquipTool(tool)
+					end)
+					task.wait(0.1)
+					return character:FindFirstChild(tool.Name)
+				end
+			end
+		end
+		return nil
+	end
+
+	local function isStab(remote)
+		return remote.Name == 'KnifeStabbed' or remote.Name == 'Stab'
+	end
+
+	-- your own stab if the hook caught one, else the calls public scripts describe
+	local function stab(knife, targetRoot)
+		if template and template.Remote.Parent then
+			pcall(function()
+				if template.Method == 'InvokeServer' then
+					template.Remote:InvokeServer(table.unpack(template.Args, 1, template.Args.n))
+				else
+					template.Remote:FireServer(table.unpack(template.Args, 1, template.Args.n))
+				end
+			end)
+		else
+			local events = knife:FindFirstChild('Events')
+			local remote = (events and events:FindFirstChild('KnifeStabbed')) or knife:FindFirstChild('Stab')
+			if remote then
+				pcall(function()
+					if remote.Name == 'Stab' then
+						remote:FireServer('Slash')
+					else
+						remote:FireServer()
+					end
+				end)
+			end
+		end
+		local handle = knife:FindFirstChild('Handle')
+		if CAN.touch and handle then
+			pcall(function()
+				X.firetouchinterest(handle, targetRoot, 0)
+				X.firetouchinterest(handle, targetRoot, 1)
+			end)
+		end
+	end
+
+	Aura = TabCombat:Module({
+		Name = 'Knife Kill Aura',
+		Description = 'Murderer: stabs everyone close to you',
+		Function = function(on)
+			if not on then return end
+			Roles:Acquire()
+			Aura:Give(function()
+				Roles:Release()
+				Hook.Observers.StabLearn = nil
+			end)
+			if installHook() then
+				Hook.Observers.StabLearn = function(remote, method, ours, ...)
+					if ours or not isStab(remote) then return end
+					template = {Remote = remote, Method = method, Args = table.pack(...)}
+				end
+			end
+
+			local running = true
+			Aura:Give(function()
+				running = false
+			end)
+			task.spawn(function()
+				while running do
+					task.wait(pause.Value)
+					if not running then break end
+					local character, humanoid, root = myParts()
+					if root and humanoid and humanoid.Health > 0 and (Roles:Get(lplr) == 'Murderer' or holds(lplr, KNIFE_TOOLS)) then
+						local knife = knifeTool()
+						if knife then
+							local home = root.CFrame
+							local moved = false
+							for _, player in ipairs(Players:GetPlayers()) do
+								if running and player ~= lplr then
+									local targetCharacter, targetHumanoid, targetRoot = aliveParts(player)
+									if targetRoot and (targetRoot.Position - root.Position).Magnitude <= range.Value then
+										if teleport.Value then
+											root.CFrame = CFrame.new(targetRoot.Position - targetRoot.CFrame.LookVector * 2.5)
+											moved = true
+											task.wait()
+										end
+										stab(knife, targetRoot)
+									end
+								end
+							end
+							if moved and root.Parent then
+								root.CFrame = home
+							end
+						end
+					end
+				end
+			end)
+		end
+	})
+	range = Aura:Slider({Name = 'Range', Min = 5, Max = 80, Default = 14, Suffix = ' studs'})
+	pause = Aura:Slider({Name = 'Pause between rounds', Min = 0.1, Max = 2, Default = 0.4, Step = 0.05, Suffix = ' s'})
+	teleport = Aura:Toggle({Name = 'Step next to each target', Default = false})
+	Aura:Label('Stab all players in range, every round. Needs the knife. If you stab once by hand it copies exactly what your game sent. Stepping next to targets reaches further but is easy to spot.')
+end
+
+do
+	local who, seconds, spin
+	local Fling
+	local function targets()
+		local list = {}
+		local _, _, myRoot = myParts()
+		for _, player in ipairs(Players:GetPlayers()) do
+			if player ~= lplr then
+				local character, humanoid, root = aliveParts(player)
+				if root then
+					local role = Roles:Get(player)
+					if who.Value == 'Everyone' or (who.Value == 'Murderer' and role == 'Murderer') or (who.Value == 'Sheriff' and (role == 'Sheriff' or role == 'Hero')) or who.Value == 'Closest' then
+						list[#list + 1] = {Player = player, Character = character, Root = root, Gap = myRoot and (root.Position - myRoot.Position).Magnitude or 0}
+					end
+				end
+			end
+		end
+		table.sort(list, function(a, b)
+			return a.Gap < b.Gap
+		end)
+		if who.Value == 'Closest' and #list > 1 then
+			return {list[1]}
+		end
+		return list
+	end
+
+	-- spin through the target, from where it is going, until it has been thrown or the time is up
+	local function flingOne(running, character, root, target)
+		local home = root.CFrame
+		local passed = {}
+		for _, part in ipairs(character:GetDescendants()) do
+			if part:IsA('BasePart') and part.CanCollide then
+				part.CanCollide = false
+				passed[#passed + 1] = part
+			end
+		end
+		local started = os.clock()
+		while running() and os.clock() - started < seconds.Value and target.Root.Parent and root.Parent do
+			root.CFrame = CFrame.new(target.Root.Position + target.Root.AssemblyLinearVelocity * 0.1)
+			root.AssemblyAngularVelocity = Vector3.new(0, spin.Value, 0)
+			root.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+			if target.Root.AssemblyLinearVelocity.Magnitude > 250 then
+				break
+			end
+			task.wait()
+		end
+		if root.Parent then
+			root.AssemblyAngularVelocity = Vector3.new(0, 0, 0)
+			root.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+			root.CFrame = home
+		end
+		for _, part in ipairs(passed) do
+			if part.Parent then
+				part.CanCollide = true
+			end
+		end
+	end
+
+	Fling = TabCombat:Module({
+		Name = 'Fling',
+		Description = 'Spin into players to launch them',
+		Function = function(on)
+			if not on then return end
+			Roles:Acquire()
+			Fling:Give(function()
+				Roles:Release()
+			end)
+			local running = true
+			local function alive()
+				return running
+			end
+			Fling:Give(function()
+				running = false
+			end)
+			task.spawn(function()
+				while running do
+					task.wait(0.15)
+					if not running then break end
+					local character, humanoid, root = myParts()
+					if character and humanoid and root and humanoid.Health > 0 then
+						for _, target in ipairs(targets()) do
+							if not running then break end
+							flingOne(alive, character, root, target)
+						end
+					end
+				end
+			end)
+		end
+	})
+	Hub.Fling = Fling
+	who = Fling:Dropdown({Name = 'Who', List = {'Murderer', 'Closest', 'Sheriff', 'Everyone'}})
+	seconds = Fling:Slider({Name = 'Time on each target', Min = 0.3, Max = 4, Default = 1.2, Step = 0.1, Suffix = ' s'})
+	spin = Fling:Slider({Name = 'Spin', Min = 10000, Max = 1000000, Default = 200000, Step = 10000})
+	Fling:Label('Flies into the target spinning, and back to where you were. Works through physics, so results vary. Pair it with Anti Fling on yourself: other flingers use the same trick.')
+end
+
+------------------------------------------------------------------------------------------ Movement
+do
+	local flySpeed
+	local Fly
+	local rising, falling = false, false
+
+	Fly = TabMovement:Module({
+		Name = 'Fly',
+		Description = 'Move where you look; Space and Shift, or the buttons, go up and down',
+		Function = function(on)
+			rising, falling = false, false
+			if not on then return end
+			local character, humanoid, root = myParts()
+			if not (character and humanoid and root) then
+				Hub:Notify('Fly: you have no character yet', 2.5)
+				Fly:SetEnabled(false)
+				return
+			end
+
+			local velocity = new('BodyVelocity', {MaxForce = Vector3.new(1e9, 1e9, 1e9), Velocity = Vector3.new(0, 0, 0)}, root)
+			Fly:Give(velocity)
+			humanoid.PlatformStand = true
+			Fly:Give(function()
+				humanoid.PlatformStand = false
+			end)
+
+			-- up and down buttons for a phone, held to move
+			if UserInputService.TouchEnabled then
+				local pad = new('ScreenGui', {Name = 'MM2HubFly', ResetOnSpawn = false, IgnoreGuiInset = true, DisplayOrder = 90}, nil)
+				local function arrow(text, offset, setter)
+					local button = styled(new('TextButton', {AutoButtonColor = false, BackgroundTransparency = 0.15, Font = Enum.Font.GothamBold, Text = text, TextSize = 20, AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -24, 0.5, offset), Size = UDim2.fromOffset(52, 52)}, pad), {BackgroundColor3 = 'Title', TextColor3 = 'Text'})
+					round(button, 26)
+					button.InputBegan:Connect(function(input)
+						local kind = input.UserInputType
+						if kind == Enum.UserInputType.Touch or kind == Enum.UserInputType.MouseButton1 then setter(true) end
+					end)
+					button.InputEnded:Connect(function()
+						setter(false)
+					end)
+				end
+				arrow('^', -34, function(state) rising = state end)
+				arrow('v', 34, function(state) falling = state end)
+				mount(pad)
+				Fly:Give(pad)
+			end
+
+			Fly:Give(RunService.Heartbeat:Connect(function()
+				local _, currentHumanoid, currentRoot = myParts()
+				if not currentRoot or velocity.Parent ~= currentRoot then
+					Fly:SetEnabled(false)
+					return
+				end
+				local camera = Workspace.CurrentCamera
+				if not camera then return end
+				local look = camera.CFrame.LookVector
+				local right = camera.CFrame.RightVector
+				local flatLook = Vector3.new(look.X, 0, look.Z)
+				if flatLook.Magnitude > 0 then
+					flatLook = flatLook.Unit
+				end
+				local move = currentHumanoid.MoveDirection
+				local forward = move:Dot(flatLook)
+				local sideways = move:Dot(right)
+				local up = (rising or UserInputService:IsKeyDown(Enum.KeyCode.Space)) and 1 or 0
+				local down = (falling or UserInputService:IsKeyDown(Enum.KeyCode.LeftShift)) and 1 or 0
+				velocity.Velocity = (look * forward + right * sideways + Vector3.new(0, up - down, 0)) * flySpeed.Value
+			end))
+		end
+	})
+	Hub.Fly = Fly
+	flySpeed = Fly:Slider({Name = 'Fly speed', Min = 10, Max = 250, Default = 60, Suffix = ' studs/s'})
+	Fly:Label('Flying can get you flagged by the game. Lower speeds are safer.')
+end
+
+do
+	local speedValue
+	local Speed
+	local original = {}
+	Speed = TabMovement:Module({
+		Name = 'Speed',
+		Description = 'Walk faster, up to 250',
+		Function = function(on)
+			if on then
+				Speed:Give(RunService.Heartbeat:Connect(function()
+					local _, humanoid = myParts()
+					if humanoid then
+						if original[humanoid] == nil then
+							original[humanoid] = humanoid.WalkSpeed
+						end
+						if humanoid.WalkSpeed ~= speedValue.Value then
+							humanoid.WalkSpeed = speedValue.Value
+						end
+					end
+				end))
+			else
+				local _, humanoid = myParts()
+				if humanoid and original[humanoid] then
+					humanoid.WalkSpeed = original[humanoid]
+				end
+				original = {}
+			end
+		end
+	})
+	speedValue = Speed:Slider({Name = 'Walk speed', Min = 16, Max = 250, Default = 32})
+end
+
+do
+	local Noclip
+	local changed = {}
+	Noclip = TabMovement:Module({
+		Name = 'Noclip',
+		Description = 'Walk through walls',
+		Function = function(on)
+			if on then
+				Noclip:Give(RunService.Stepped:Connect(function()
+					local character = lplr.Character
+					if not character then return end
+					for _, part in ipairs(character:GetDescendants()) do
+						if part:IsA('BasePart') and part.CanCollide then
+							part.CanCollide = false
+							changed[part] = true
+						end
+					end
+				end))
+			else
+				for part in pairs(changed) do
+					if part.Parent then
+						part.CanCollide = true
+					end
+				end
+				changed = {}
+			end
+		end
+	})
+end
+
+do
+	local jumpValue, infinite
+	local Jump
+	local original = {}
+	local function restore(humanoid)
+		if humanoid and original[humanoid] ~= nil then
+			humanoid.JumpPower = original[humanoid]
+			original[humanoid] = nil
+		end
+	end
+	Jump = TabMovement:Module({
+		Name = 'Jump',
+		Description = 'Higher jumps. At 50 it leaves the game alone',
+		Function = function(on)
+			if on then
+				Jump:Give(RunService.Heartbeat:Connect(function()
+					local _, humanoid = myParts()
+					if not humanoid then return end
+					if jumpValue.Value == 50 then
+						-- 50 is the normal jump: put the game's own value back and stop touching it
+						restore(humanoid)
+					else
+						if original[humanoid] == nil then
+							original[humanoid] = humanoid.JumpPower
+						end
+						humanoid.UseJumpPower = true
+						if humanoid.JumpPower ~= jumpValue.Value then
+							humanoid.JumpPower = jumpValue.Value
+						end
+					end
+				end))
+				Jump:Give(UserInputService.JumpRequest:Connect(function()
+					if infinite.Value then
+						local _, humanoid = myParts()
+						if humanoid then
+							humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+						end
+					end
+				end))
+			else
+				local _, humanoid = myParts()
+				restore(humanoid)
+				original = {}
+			end
+		end
+	})
+	jumpValue = Jump:Slider({Name = 'Jump power', Min = 50, Max = 300, Default = 80})
+	infinite = Jump:Toggle({Name = 'Infinite jump', Default = false})
+end
+
+do
+	local power, reach
+	local Wallhop
+	Wallhop = TabMovement:Module({
+		Name = 'Wallhop',
+		Description = 'Jump again off any wall while you are in the air',
+		Function = function(on)
+			if not on then return end
+			local last = 0
+			Wallhop:Give(UserInputService.JumpRequest:Connect(function()
+				local character, humanoid, root = myParts()
+				if not (character and humanoid and root) or os.clock() - last < 0.25 then return end
+				local state = humanoid:GetState()
+				if state ~= Enum.HumanoidStateType.Freefall and state ~= Enum.HumanoidStateType.Jumping then return end
+
+				local params = RaycastParams.new()
+				params.FilterType = Enum.RaycastFilterType.Exclude
+				params.FilterDescendantsInstances = {character}
+				local best
+				for step = 0, 7 do
+					local angle = step * math.pi / 4
+					local direction = Vector3.new(math.cos(angle), 0, math.sin(angle))
+					local hit = Workspace:Raycast(root.Position, direction * reach.Value, params)
+					if hit and (not best or hit.Distance < best.Distance) then
+						best = hit
+					end
+				end
+				if best then
+					last = os.clock()
+					local push = best.Normal * power.Value * 0.6
+					root.AssemblyLinearVelocity = Vector3.new(push.X, power.Value, push.Z)
+				end
+			end))
+		end
+	})
+	power = Wallhop:Slider({Name = 'Hop power', Min = 30, Max = 120, Default = 55})
+	reach = Wallhop:Slider({Name = 'Wall reach', Min = 2, Max = 8, Default = 3.5, Step = 0.5, Suffix = ' studs'})
+end
+
+------------------------------------------------------------------------------------------ Misc
+do
+	local cap, ghost, undo
+	local AntiFling
+	local changed = {}
+	local lastSafe
+
+	AntiFling = TabMisc:Module({
+		Name = 'Anti Fling',
+		Description = 'Other players cannot launch you',
+		Function = function(on)
+			if on then
+				-- Flinging needs a collision. Other players' bodies are made solid to nobody but themselves.
+				AntiFling:Give(RunService.Stepped:Connect(function()
+					if not ghost.Value then return end
+					for _, player in ipairs(Players:GetPlayers()) do
+						local character = player ~= lplr and player.Character
+						if character then
+							for _, part in ipairs(character:GetDescendants()) do
+								if part:IsA('BasePart') and part.CanCollide then
+									part.CanCollide = false
+									changed[part] = true
+								end
+							end
+						end
+					end
+				end))
+
+				-- and if something launches you anyway, the launch is cancelled and you are put back where you were safe
+				AntiFling:Give(RunService.Heartbeat:Connect(function()
+					local _, _, root = myParts()
+					if not root then return end
+					local flying = Hub.Fly and Hub.Fly.Enabled
+					local flinging = Hub.Fling and Hub.Fling.Enabled
+					local speed = root.AssemblyLinearVelocity.Magnitude
+					local spinning = root.AssemblyAngularVelocity.Magnitude
+					if not flinging and spinning > 60 then
+						root.AssemblyAngularVelocity = Vector3.new(0, 0, 0)
+					end
+					if not flying and speed > cap.Value then
+						root.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+						root.AssemblyAngularVelocity = Vector3.new(0, 0, 0)
+						if undo.Value and lastSafe then
+							root.CFrame = lastSafe
+						end
+					elseif speed < cap.Value / 2 then
+						lastSafe = root.CFrame
+					end
+				end))
+			else
+				for part in pairs(changed) do
+					if part.Parent then
+						part.CanCollide = true
+					end
+				end
+				changed = {}
+				lastSafe = nil
+			end
+		end
+	})
+	cap = AntiFling:Slider({Name = 'Launch speed limit', Min = 80, Max = 600, Default = 250, Step = 10, Suffix = ' studs/s'})
+	ghost = AntiFling:Toggle({Name = 'Walk through other players', Default = true})
+	undo = AntiFling:Toggle({Name = 'Put me back after a launch', Default = true})
+	AntiFling:Label('A fall is faster than you would think, so the limit starts high. It stands aside while Fly is on.')
+end
+
+------------------------------------------------------------------------------------------ Farm
+-- coins and the map's coin container, followed by events
+local looseCoins = {}
+for _, instance in ipairs(Workspace:GetDescendants()) do
+	if COIN_NAMES[instance.Name] and instance:IsA('BasePart') then
+		looseCoins[instance] = true
+	end
+end
+connect(Workspace.DescendantAdded, function(instance)
+	if COIN_NAMES[instance.Name] and instance:IsA('BasePart') then
+		looseCoins[instance] = true
+	end
+end)
+
+-- the live map is the model that holds a CoinContainer
+local function coinContainer()
+	for _, child in ipairs(Workspace:GetChildren()) do
+		if child:IsA('Model') then
+			local container = child:FindFirstChild('CoinContainer')
+			if container then
+				return container
+			end
+		end
+	end
+	return nil
+end
+
+local function liveCoins()
+	local list = {}
+	local container = coinContainer()
+	if container then
+		for _, part in ipairs(container:GetChildren()) do
+			if part:IsA('BasePart') and part.Parent then
+				list[#list + 1] = part
+			end
+		end
+		return list
+	end
+	for part in pairs(looseCoins) do
+		if part.Parent == nil then
+			looseCoins[part] = nil
+		else
+			list[#list + 1] = part
+		end
+	end
+	return list
+end
+
+local function nearestTo(position, list)
+	local best, bestDistance
+	for _, part in ipairs(list) do
+		local gap = (part.Position - position).Magnitude
+		if not bestDistance or gap < bestDistance then
+			best, bestDistance = part, gap
+		end
+	end
+	return best, bestDistance
+end
+
+do
+	local method, speed, delay, bagMode, safe, avoid, antiAfk
+	local AutoFarm
+	local bag = {Current = 0, Max = 0}
+	local platform
+	local statusLabel
+	local hiding, hidePosition
+
+	local function bagFull()
+		return bag.Max > 0 and bag.Current >= bag.Max
+	end
+
+	local function park(root)
+		if not platform or not platform.Parent then
+			platform = new('Part', {Name = 'MM2HubSafe', Anchored = true, Size = Vector3.new(60, 2, 60), Position = Vector3.new(0, -120, 0), Transparency = 1, CanCollide = true}, Workspace)
+		end
+		root.CFrame = CFrame.new(0, -117, 0)
+		root.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+	end
+
+	local function goTo(root, part, running)
+		if method.Value == 'Touch' and CAN.touch then
+			pcall(function()
+				X.firetouchinterest(root, part, 0)
+				X.firetouchinterest(root, part, 1)
+			end)
+			task.wait()
+		elseif method.Value == 'Teleport' then
+			root.CFrame = part.CFrame
+			task.wait()
+		else
+			local gap = (part.Position - root.Position).Magnitude
+			local seconds = math.max(gap / speed.Value, 0.05)
+			local tweenObject = TweenService:Create(root, TweenInfo.new(seconds, Enum.EasingStyle.Linear), {CFrame = part.CFrame})
+			tweenObject:Play()
+			local deadline = os.clock() + seconds + 0.1
+			while running() and os.clock() < deadline and part.Parent and root.Parent do
+				task.wait()
+			end
+			tweenObject:Cancel()
+			pcall(function()
+				root.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+			end)
+		end
+	end
+
+	AutoFarm = TabFarm:Module({
+		Name = 'Auto Farm',
+		Description = 'Collects coins round after round',
+		Function = function(on)
+			if not on then
+				if platform then
+					platform:Destroy()
+					platform = nil
+				end
+				return
+			end
+			Roles:Acquire()
+			AutoFarm:Give(function()
+				Roles:Release()
+			end)
+
+			-- the bag: the game reports (coin type, current, max) every time a coin is picked up
+			local remotes = ReplicatedStorage:FindFirstChild('Remotes')
+			local gameplay = remotes and remotes:FindFirstChild('Gameplay')
+			local collected = gameplay and gameplay:FindFirstChild('CoinCollected')
+			if collected and collected:IsA('RemoteEvent') then
+				AutoFarm:Give(collected.OnClientEvent:Connect(function(_, current, maximum)
+					if type(current) == 'number' then bag.Current = current end
+					if type(maximum) == 'number' then bag.Max = maximum end
+				end))
+			end
+			-- a new round empties the bag
+			local function newRound()
+				bag.Current = 0
+			end
+			if gameplay then
+				for _, name in ipairs({'RoundStart', 'LoadingMap'}) do
+					local remote = gameplay:FindFirstChild(name)
+					if remote and remote:IsA('RemoteEvent') then
+						AutoFarm:Give(remote.OnClientEvent:Connect(newRound))
+					end
+				end
+			end
+			AutoFarm:Give(Workspace.DescendantAdded:Connect(function(instance)
+				if instance.Name == 'CoinContainer' then
+					newRound()
+				end
+			end))
+
+			if antiAfk.Value then
+				local ok, virtualUser = pcall(function()
+					return game:GetService('VirtualUser')
+				end)
+				if ok and virtualUser then
+					AutoFarm:Give(lplr.Idled:Connect(function()
+						virtualUser:CaptureController()
+						virtualUser:ClickButton2(Vector2.new())
+					end))
+				end
+			end
+
+			local running = true
+			local function alive()
+				return running
+			end
+			AutoFarm:Give(function()
+				running = false
+			end)
+			hiding, hidePosition = false, nil
+
+			task.spawn(function()
+				while running do
+					task.wait()
+					if not running then break end
+					local character, humanoid, root = myParts()
+					if not (character and humanoid and root and humanoid.Health > 0) then
+						statusLabel:SetText('Waiting for you to spawn')
+						task.wait(0.5)
+					elseif bagFull() then
+						statusLabel:SetText('Bag full (' .. bag.Current .. '/' .. bag.Max .. ')')
+						if bagMode.Value == 'Reset character' then
+							humanoid.Health = 0
+							bag.Current = 0
+							task.wait(4)
+						elseif safe.Value then
+							park(root)
+							task.wait(0.5)
+						else
+							task.wait(0.5)
+						end
+					else
+						-- Hiding is judged from where you were when you hid, not from the hiding place (which is far from
+						-- everyone), and you only come out once the murderer is well away from there.
+						local threat = false
+						if avoid.Value and Roles:Get(lplr) ~= 'Murderer' then
+							local _, _, murdererRoot = Roles:Find('Murderer')
+							if murdererRoot then
+								local reference = hiding and hidePosition or root.Position
+								threat = (murdererRoot.Position - reference).Magnitude < (hiding and 45 or 28)
+								if threat and not hiding then
+									hiding, hidePosition = true, root.Position
+								end
+							end
+						end
+						if not threat then
+							hiding = false
+						end
+						local list = liveCoins()
+						if threat then
+							statusLabel:SetText('Murderer close: staying safe')
+							if safe.Value then park(root) end
+							task.wait(0.4)
+						elseif #list == 0 then
+							statusLabel:SetText('No coins right now')
+							task.wait(0.4)
+						else
+							local target = nearestTo(root.Position, list)
+							statusLabel:SetText('Collecting' .. (bag.Max > 0 and (' (' .. bag.Current .. '/' .. bag.Max .. ')') or ''))
+							goTo(root, target, alive)
+							if delay.Value > 0 then
+								task.wait(delay.Value)
+							end
+						end
+					end
+				end
+			end)
+		end
+	})
+	method = AutoFarm:Dropdown({Name = 'Method', List = {'Teleport', 'Tween', 'Touch'}})
+	speed = AutoFarm:Slider({Name = 'Tween speed', Min = 30, Max = 1000, Default = 300, Step = 10, Suffix = ' studs/s'})
+	delay = AutoFarm:Slider({Name = 'Pause between coins', Min = 0, Max = 1, Default = 0, Step = 0.05, Suffix = ' s'})
+	bagMode = AutoFarm:Dropdown({Name = 'Bag full', List = {'Wait safely', 'Reset character'}})
+	safe = AutoFarm:Toggle({Name = 'Safe spot underground', Default = true})
+	avoid = AutoFarm:Toggle({Name = 'Hide from the murderer', Default = true})
+	antiAfk = AutoFarm:Toggle({Name = 'Anti-AFK', Default = true})
+	statusLabel = AutoFarm:Label('Idle')
+	AutoFarm:Label('Built for speed: a new coin every frame, no pause. Teleport is fastest, Tween (300 studs/s) is gentler, and the pause slider slows it down if the game objects. When the bag is full the farm waits or resets you.')
+end
+
+do
+	local method
+	local Grabber
+	Grabber = TabFarm:Module({
+		Name = 'Gun Grabber',
+		Description = 'Picks up the dropped gun',
+		Function = function(on)
+			if not on then return end
+			local running = true
+			Grabber:Give(function()
+				running = false
+			end)
+
+			local drop
+			for _, instance in ipairs(Workspace:GetDescendants()) do
+				if GUN_DROP_NAMES[instance.Name] then
+					drop = instance
+				end
+			end
+			Grabber:Give(Workspace.DescendantAdded:Connect(function(instance)
+				if GUN_DROP_NAMES[instance.Name] then
+					drop = instance
+				end
+			end))
+
+			local function grab()
+				local character, humanoid, root = myParts()
+				local part = partOf(drop)
+				if not (root and humanoid and humanoid.Health > 0 and part) then return end
+				if holds(lplr, KNIFE_TOOLS) or holds(lplr, GUN_TOOLS) then return end
+
+				if (method.Value == 'Auto' or method.Value == 'Touch') and CAN.touch then
+					pcall(function()
+						X.firetouchinterest(root, part, 0)
+						X.firetouchinterest(root, part, 1)
+					end)
+					task.wait(0.2)
+					if not part.Parent or holds(lplr, GUN_TOOLS) then return end
+				end
+				if method.Value == 'Auto' or method.Value == 'Teleport' then
+					local home = root.CFrame
+					root.CFrame = part.CFrame + Vector3.new(0, 2, 0)
+					task.wait(0.25)
+					if root.Parent then
+						root.CFrame = home
+					end
+				end
+			end
+
+			-- A drop it cannot take is tried three times, not forever; a new drop starts the count again.
+			local attempts = {}
+			task.spawn(function()
+				while running do
+					if drop and drop.Parent and (attempts[drop] or 0) < 3 then
+						attempts[drop] = (attempts[drop] or 0) + 1
+						pcall(grab)
+						task.wait(1.5)
+					else
+						task.wait(0.2)
+					end
+				end
+			end)
+		end
+	})
+	method = Grabber:Dropdown({Name = 'Method', List = {'Auto', 'Touch', 'Teleport'}})
+	Grabber:Label('Auto tries the touch first, then flies to the gun and straight back. The murderer cannot take it.')
+end
+
+do
+	local interval, maxOpens
+	local status
+	local Crates
+	local recorded
+	local function forget()
+		recorded = nil
+		if status then status:SetText('Nothing recorded yet. Open one box yourself.') end
+	end
+
+	-- a call that is about boxes and is not the gun or the knife or chat
+	local function aboutBoxes(remote)
+		local path = string.lower(remote:GetFullName())
+		if string.find(path, 'chat', 1, true) or isGunRemote(remote) or isKnifeRemote(remote) then return false end
+		return string.find(path, 'crate', 1, true) ~= nil or string.find(path, 'box', 1, true) ~= nil or string.find(path, 'mystery', 1, true) ~= nil
+	end
+
+	Crates = TabFarm:Module({
+		Name = 'Auto Open Crates',
+		Description = 'Opens boxes over and over',
+		Function = function(on)
+			if not on then return end
+			if not installHook() then
+				Hub:Notify('Auto Open Crates learns the call from you, which needs hookmetamethod; this executor has none', 5, 'Off')
+				Crates:SetEnabled(false)
+				return
+			end
+			Hook.Observers.CrateLearn = function(remote, method, ours, ...)
+				if ours or not aboutBoxes(remote) then return end
+				recorded = {Remote = remote, Method = method, Args = table.pack(...)}
+				status:SetText('Recorded ' .. remote.Name .. '. Repeating it now.')
+			end
+			Crates:Give(function()
+				Hook.Observers.CrateLearn = nil
+			end)
+
+			local running = true
+			Crates:Give(function()
+				running = false
+			end)
+			task.spawn(function()
+				local opens, failures = 0, 0
+				if not recorded then
+					status:SetText('Open one box yourself so I can learn the call.')
+				end
+				while running do
+					task.wait(0.2)
+					if recorded and recorded.Remote.Parent then
+						local call = recorded
+						local ok, result = pcall(function()
+							if call.Method == 'InvokeServer' then
+								return call.Remote:InvokeServer(table.unpack(call.Args, 1, call.Args.n))
+							end
+							call.Remote:FireServer(table.unpack(call.Args, 1, call.Args.n))
+							return true
+						end)
+						if ok and result ~= nil and result ~= false then
+							opens = opens + 1
+							failures = 0
+						else
+							failures = failures + 1
+						end
+						status:SetText('Opened ' .. opens .. (maxOpens.Value > 0 and (' of ' .. maxOpens.Value) or '') .. (failures > 0 and ('  (refused ' .. failures .. 'x)') or ''))
+						if failures >= 3 then
+							Hub:Notify('Auto Open Crates stopped: the game refused 3 opens in a row (out of coins or keys?)', 5, 'Off')
+							Crates:SetEnabled(false)
+							return
+						end
+						if maxOpens.Value > 0 and opens >= maxOpens.Value then
+							Hub:Notify('Auto Open Crates opened ' .. opens .. ' boxes and stopped', 4)
+							Crates:SetEnabled(false)
+							return
+						end
+						task.wait(interval.Value)
+					end
+				end
+			end)
+		end
+	})
+	interval = Crates:Slider({Name = 'Pause between opens', Min = 1, Max = 10, Default = 3, Step = 0.5, Suffix = ' s'})
+	maxOpens = Crates:Slider({Name = 'Stop after (0 = never)', Min = 0, Max = 100, Default = 10})
+	Crates:Button({Name = 'Forget the recorded box', Function = forget})
+	status = Crates:Label('Open one box yourself so I can learn the call.')
+	Crates:Label('Every open spends what the box costs (coins, gems or a key). It stops by itself when the game refuses three in a row.')
+end
+
+------------------------------------------------------------------------------------------ Settings
+do
+	local interface = TabSettings:Module({Name = 'Interface', Description = 'Look and feel', NoToggle = true, Expanded = true})
+	interface:Dropdown({Name = 'Theme', List = THEME_NAMES, Function = function(value)
+		Hub:SetTheme(value)
+	end})
+	interface:Slider({Name = 'Transparency', Min = 0, Max = 60, Default = 0, Step = 5, Suffix = '%', Function = function(value)
+		Hub:SetTransparency(value)
+	end})
+	interface:Slider({Name = 'Menu size', Min = 70, Max = 140, Default = 100, Step = 5, Suffix = '%', Function = function(value)
+		Hub:SetScale(value)
+	end})
+	interface:Toggle({Name = 'Notifications', Default = true, Function = function(value)
+		Hub.Settings.Notifications = value
+	end})
+	local menuKey
+	menuKey = interface:Button({Name = 'Menu key: ' .. Hub.Settings.MenuKey .. '  (tap, then press a key)', Function = function()
+		menuKey.Text = 'Press a key...'
+		Hub:Listen(function(name)
+			if name and name ~= 'Escape' and name ~= 'Unknown' then
+				Hub.Settings.MenuKey = name
+			end
+			menuKey.Text = 'Menu key: ' .. Hub.Settings.MenuKey .. '  (tap, then press a key)'
+		end)
+	end})
+end
+
+do
+	local configs = TabSettings:Module({Name = 'Configs', Description = 'Save and load every setting', NoToggle = true})
+	configs.NoExport = true
+	local memory = env.MM2HubMemory or {}
+	env.MM2HubMemory = memory
+	local nameBox, saved, status, autoload
+
+	local function ensureFolders()
+		if not (CAN.files and CAN.folders) then return false end
+		if not X.isfolder(FOLDER) then pcall(X.makefolder, FOLDER) end
+		if not X.isfolder(FOLDER .. '/configs') then pcall(X.makefolder, FOLDER .. '/configs') end
+		return true
+	end
+
+	local function pathOf(name)
+		return FOLDER .. '/configs/' .. name .. '.json'
+	end
+
+	local function clean(name)
+		return (string.gsub(name or '', '[^%w%-_ ]', ''))
+	end
+
+	local function names()
+		local list = {}
+		if CAN.files and CAN.list and ensureFolders() then
+			local ok, files = pcall(X.listfiles, FOLDER .. '/configs')
+			if ok and type(files) == 'table' then
+				for _, file in ipairs(files) do
+					local name = string.match(file, '([^/\\]+)%.json$')
+					if name then list[#list + 1] = name end
+				end
+			end
+		else
+			for name in pairs(memory) do
+				list[#list + 1] = name
+			end
+		end
+		table.sort(list)
+		return list
+	end
+
+	local function refresh()
+		local list = names()
+		saved:SetList(#list > 0 and list or {'(none yet)'})
+	end
+
+	local function say(text)
+		status:SetText(text)
+		Hub:Notify(text, 2.5)
+	end
+
+	local function save(name)
+		name = clean(name)
+		if name == '' then say('Type a name first') return end
+		local encoded = HttpService:JSONEncode(Hub:Export())
+		if CAN.files and ensureFolders() then
+			X.writefile(pathOf(name), encoded)
+			say('Saved ' .. name)
+		else
+			memory[name] = encoded
+			say('Saved ' .. name .. ' (kept until you leave: this executor has no file access)')
+		end
+		refresh()
+		saved:Set(name)
+	end
+
+	local function load(name)
+		name = clean(name)
+		local encoded
+		if CAN.files and ensureFolders() and X.isfile(pathOf(name)) then
+			encoded = X.readfile(pathOf(name))
+		else
+			encoded = memory[name]
+		end
+		if not encoded then say('No config called ' .. name) return false end
+		local ok, data = pcall(function()
+			return HttpService:JSONDecode(encoded)
+		end)
+		if not ok or type(data) ~= 'table' then say(name .. ' could not be read') return false end
+		Hub:Import(data)
+		say('Loaded ' .. name)
+		return true
+	end
+
+	nameBox = configs:TextBox({Name = 'Name', Default = 'default', Placeholder = 'config name'})
+	saved = configs:Dropdown({Name = 'Saved', List = {'(none yet)'}, Function = function(value)
+		if value ~= '(none yet)' then nameBox:Set(value, true) end
+	end})
+	configs:Button({Name = 'Save', Function = function() save(nameBox.Value) end})
+	configs:Button({Name = 'Load', Function = function() load(nameBox.Value) end})
+	configs:Button({Name = 'Delete', Function = function()
+		local name = clean(nameBox.Value)
+		if CAN.files and ensureFolders() and X.isfile(pathOf(name)) and X.delfile then
+			pcall(X.delfile, pathOf(name))
+		end
+		memory[name] = nil
+		say('Deleted ' .. name)
+		refresh()
+	end})
+	autoload = configs:Toggle({Name = 'Load this config on start', Default = false, Function = function(value)
+		if not (CAN.files and ensureFolders()) then say('Needs file access, which this executor lacks') return end
+		if value then
+			X.writefile(FOLDER .. '/autoload.txt', clean(nameBox.Value))
+			say('Will load ' .. clean(nameBox.Value) .. ' on start')
+		else
+			X.writefile(FOLDER .. '/autoload.txt', '')
+			say('Auto-load off')
+		end
+	end})
+	status = configs:Label('Nothing saved or loaded yet')
+	refresh()
+
+	-- the config named in autoload.txt, loaded once the menu is built
+	Hub.AutoLoad = function()
+		if CAN.files and CAN.folders and X.isfolder(FOLDER) and X.isfile(FOLDER .. '/autoload.txt') then
+			local name = clean(X.readfile(FOLDER .. '/autoload.txt'))
+			if name ~= '' then
+				nameBox:Set(name, true)
+				autoload:Set(true, true)
+				load(name)
+			end
+		end
+	end
+end
+
+do
+	local about = TabSettings:Module({Name = 'This executor', Description = 'What it can and cannot do here', NoToggle = true})
+	local function yes(flag)
+		return flag and 'yes' or 'no'
+	end
+	local name = 'unknown'
+	if has('identify') then
+		local ok, found = pcall(X.identify)
+		if ok and found then name = tostring(found) end
+	end
+	about:Label('Executor: ' .. name)
+	about:Label('Hooks (silent aim, crates): ' .. yes(CAN.hook) .. '    Files (configs): ' .. yes(CAN.files))
+	about:Label('Touch (coin and gun touch): ' .. yes(CAN.touch) .. '    Clipboard: ' .. yes(CAN.clipboard))
+	about:Label('A module that needs something marked no tells you when you switch it on.')
+end
+
+do
+	local unload = TabSettings:Module({Name = 'Script', Description = 'Turn the whole thing off', NoToggle = true})
+	unload:Button({Name = 'Unload script', Function = function()
+		Hub:Notify('Unloading MM2 Hub', 1.5)
+		task.delay(0.4, function()
+			Hub:Destroy()
+		end)
+	end})
+end
+
+------------------------------------------------------------------------------------------ yours
+--[[ A template for a module of your own. Put it above the line that hands the hub out below.
+
+local Extra = Hub:Tab('Extra')                        -- a new tab (or use one above: TabVisuals, TabCombat, TabMovement, TabFarm, TabMisc)
+
+do
+	local amount
+	local Example
+	Example = Extra:Module({
+		Name = 'Example',
+		Description = 'What it does',
+		Function = function(on)
+			if not on then return end                  -- switching off releases everything given below
+			Example:Give(RunService.Heartbeat:Connect(function()
+				print('running with', amount.Value)
+			end))
+		end
+	})
+	amount = Example:Slider({Name = 'Amount', Min = 1, Max = 10, Default = 3})
+	Example:Toggle({Name = 'Loud', Default = false})
+	Example:Dropdown({Name = 'Mode', List = {'One', 'Two'}})
+	Example:Button({Name = 'Do it once', Function = function() print('done') end})
+end
+]]
+
+------------------------------------------------------------------------------------------ done
+local baseDestroy = Hub.Destroy
+function Hub:Destroy()
+	baseDestroy(self)
+	if env.MM2Hub == self then
+		env.MM2Hub = nil
+	end
+end
+
+env.MM2Hub = Hub
+if Hub.AutoLoad then
+	task.spawn(Hub.AutoLoad)
+end
+Hub:Notify('MM2 Hub loaded. ' .. (UserInputService.TouchEnabled and 'Tap the M button.' or ('Press ' .. Hub.Settings.MenuKey .. '.')), 4)
